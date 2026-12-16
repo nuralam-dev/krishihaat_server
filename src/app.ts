@@ -3,6 +3,10 @@ import express from "express";
 import type { ErrorRequestHandler } from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
+import { toNodeHandler } from "better-auth/node";
+
+import { env } from "./config/env.js";
+import { auth } from "./lib/auth.js";
 
 const app = express();
 
@@ -11,10 +15,16 @@ app.disable("x-powered-by");
 app.use(helmet());
 app.use(
   cors({
-    origin: process.env.CLIENT_URL ?? "http://localhost:3000",
+    origin: env.CLIENT_URL,
+    credentials: true,
   }),
 );
 app.use(pinoHttp());
+
+// BetterAuth reads the raw request body itself, so it has to run before
+// express.json() consumes the stream. Express 5 needs the named wildcard.
+app.all("/api/auth/*splat", toNodeHandler(auth));
+
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
