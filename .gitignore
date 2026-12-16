@@ -1,0 +1,19 @@
+# environment
+.env
+.env.*
+!.env.example
+
+# dependencies
+node_modules/
+
+# build
+dist/
+
+# coverage
+coverage/
+
+# logs
+*.log
+
+# misc
+.DS_Store
