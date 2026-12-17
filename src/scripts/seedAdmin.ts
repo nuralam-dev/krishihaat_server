@@ -1,5 +1,7 @@
 import "dotenv/config";
 
+import type { Db } from "mongodb";
+
 // The admin credentials are read here only, never by the running server.
 function readCredentials(): { name: string; email: string; password: string } {
   const name = process.env.ADMIN_NAME?.trim() ?? "";
@@ -36,6 +38,77 @@ function readCredentials(): { name: string; email: string; password: string } {
 
 type Credentials = { name: string; email: string; password: string };
 
+type BetterAuthIndex = {
+  table: string;
+  key: Record<string, 1>;
+  name: string;
+  unique: boolean;
+};
+
+// The indexes BetterAuth's MongoDB adapter builds for this schema. The adapter
+// starts them in the background and offers no promise for that work, so the
+// seed repeats the same, idempotent createIndex calls and awaits them itself.
+const betterAuthIndexes: BetterAuthIndex[] = [
+  {
+    table: "users",
+    key: { email: 1 },
+    name: "users_email_uidx",
+    unique: true,
+  },
+  {
+    table: "session",
+    key: { token: 1 },
+    name: "session_token_uidx",
+    unique: true,
+  },
+  {
+    table: "session",
+    key: { userId: 1 },
+    name: "session_userId_idx",
+    unique: false,
+  },
+  {
+    table: "account",
+    key: { userId: 1 },
+    name: "account_userId_idx",
+    unique: false,
+  },
+  {
+    table: "verification",
+    key: { identifier: 1 },
+    name: "verification_identifier_idx",
+    unique: false,
+  },
+];
+
+// An identical createIndex returns once the index exists, so this also waits
+// for a build BetterAuth already started. Fails loudly if one is still absent.
+async function completeBetterAuthIndexes(db: Db): Promise<void> {
+  for (const index of betterAuthIndexes) {
+    await db
+      .collection(index.table)
+      .createIndex(index.key, { name: index.name, unique: index.unique });
+  }
+
+  const tables = [...new Set(betterAuthIndexes.map((index) => index.table))];
+  const missing: string[] = [];
+  for (const table of tables) {
+    const present = new Set(
+      (await db.collection(table).indexes()).map((entry) => entry.name),
+    );
+    for (const index of betterAuthIndexes) {
+      if (index.table === table && !present.has(index.name)) {
+        missing.push(index.name);
+      }
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `Required BetterAuth indexes are missing: ${missing.join(", ")}.`,
+    );
+  }
+}
+
 // Loaded only after the credentials check, so a bad run never opens MongoDB.
 async function seedAdmin(credentials: Credentials): Promise<void> {
   const { connectDatabase, db, mongoClient } =
@@ -43,11 +116,14 @@ async function seedAdmin(credentials: Credentials): Promise<void> {
 
   await connectDatabase();
 
+  let failure: unknown;
+  let betterAuthStarted = false;
+
   try {
-    const { ObjectId } = await import("mongodb");
-    const { auth } = await import("../lib/auth.js");
     const { name, email, password } = credentials;
 
+    // Read before BetterAuth is imported, so an existing admin returns without
+    // starting any index work in this process.
     const existing = await db.collection("users").findOne({ email });
     if (existing) {
       if (existing.role === "admin") {
@@ -58,6 +134,13 @@ async function seedAdmin(credentials: Credentials): Promise<void> {
         `${email} already belongs to a non-admin user, refusing to change its role.`,
       );
     }
+
+    const { ObjectId } = await import("mongodb");
+    const { auth } = await import("../lib/auth.js");
+    betterAuthStarted = true;
+
+    // Context creation is what starts BetterAuth's background index work.
+    await auth.$context;
 
     // Sign-up through BetterAuth so the password is hashed properly.
     const result = await auth.api.signUpEmail({
@@ -75,10 +158,22 @@ async function seedAdmin(credentials: Credentials): Promise<void> {
     }
 
     console.log(`Admin account created for ${email}.`);
+  } catch (error) {
+    failure = error;
   } finally {
+    // Index work started above settles here, before the client closes.
+    if (betterAuthStarted) {
+      try {
+        await completeBetterAuthIndexes(db);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
     // Runs only when the connection above was actually opened.
     await mongoClient.close().catch(() => undefined);
   }
+
+  if (failure !== undefined) throw failure;
 }
 
 function errorMessage(error: unknown): string {
