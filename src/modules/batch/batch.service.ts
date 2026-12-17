@@ -1,12 +1,31 @@
 import { ObjectId } from "mongodb";
 
 import { Crop } from "../crop/crop.model.js";
+import { Order } from "../order/order.model.js";
 import * as userService from "../user/user.service.js";
 import { Batch } from "./batch.model.js";
-import type { CreateBatchBody } from "./batch.validation.js";
+import type { IBatch } from "./batch.interface.js";
+import type { CreateBatchBody, UpdateBatchBody } from "./batch.validation.js";
 
 function httpError(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
+}
+
+function toObjectId(id: string): ObjectId {
+  if (!/^[0-9a-f]{24}$/i.test(id)) throw httpError(400, "Invalid batch id");
+  return new ObjectId(id);
+}
+
+// Ownership is decided by the email the batch was created with.
+async function findOwnBatch(batchId: string, operatorEmail: string) {
+  const id = toObjectId(batchId);
+
+  const batch = await Batch.findById(id).lean();
+  if (!batch) throw httpError(404, "Batch not found");
+  if (batch.operatorEmail !== operatorEmail) {
+    throw httpError(403, "Forbidden");
+  }
+  return { id, batch };
 }
 
 export async function createBatch(userId: string, input: CreateBatchBody) {
@@ -44,4 +63,103 @@ export async function createBatch(userId: string, input: CreateBatchBody) {
   });
 
   return batch.toObject();
+}
+
+export async function updateBatch(
+  batchId: string,
+  operatorEmail: string,
+  patch: UpdateBatchBody,
+) {
+  const { id, batch } = await findOwnBatch(batchId, operatorEmail);
+
+  if (batch.status !== "open") {
+    throw httpError(409, "Only open batches can be edited");
+  }
+
+  // Quantity already committed to orders; it never changes with the batch.
+  const soldKg = batch.totalKg - batch.availableKg;
+  const newTotalKg = patch.totalKg ?? batch.totalKg;
+  const newMinOrderKg = patch.minOrderKg ?? batch.minOrderKg;
+
+  if (newMinOrderKg > newTotalKg) {
+    throw httpError(400, "Minimum order kg cannot exceed total kg");
+  }
+  if (newTotalKg < soldKg) {
+    throw httpError(
+      409,
+      "Total kg cannot be less than the quantity already sold",
+    );
+  }
+
+  const set: Partial<IBatch> = { availableKg: newTotalKg - soldKg };
+
+  if (patch.cropId !== undefined) {
+    const crop = await Crop.findOne({
+      _id: new ObjectId(patch.cropId),
+      isActive: true,
+    }).lean();
+    if (!crop) throw httpError(404, "Crop not found");
+    set.cropId = crop._id;
+    set.cropName = crop.name;
+    set.category = crop.category;
+    set.image = patch.image ?? crop.image;
+  } else if (patch.image !== undefined) {
+    set.image = patch.image;
+  }
+
+  if (patch.title !== undefined) set.title = patch.title;
+  if (patch.description !== undefined) set.description = patch.description;
+  if (patch.district !== undefined) set.district = patch.district;
+  if (patch.harvestDate !== undefined) set.harvestDate = patch.harvestDate;
+  if (patch.pricePerKg !== undefined) set.pricePerKg = patch.pricePerKg;
+  if (patch.deliveryCharge !== undefined) {
+    set.deliveryCharge = patch.deliveryCharge;
+  }
+  if (patch.totalKg !== undefined) set.totalKg = newTotalKg;
+  if (patch.minOrderKg !== undefined) set.minOrderKg = newMinOrderKg;
+
+  // The guard repeats the state read above, so a batch that changed in the
+  // meantime never receives a stale stock calculation.
+  const updated = await Batch.findOneAndUpdate(
+    {
+      _id: id,
+      status: "open",
+      totalKg: batch.totalKg,
+      availableKg: batch.availableKg,
+    },
+    { $set: set },
+    { returnDocument: "after" },
+  );
+  if (!updated) {
+    throw httpError(409, "Batch changed while it was being updated");
+  }
+  return updated.toObject();
+}
+
+export async function deleteBatch(
+  batchId: string,
+  operatorEmail: string,
+): Promise<void> {
+  const { id } = await findOwnBatch(batchId, operatorEmail);
+
+  // Confirmed, paid and fulfilled orders keep their history intact, so the
+  // batch they point at has to stay.
+  const blocking = await Order.exists({
+    batchId: id,
+    $or: [
+      { status: { $in: ["confirmed", "dispatched", "delivered"] } },
+      { paymentStatus: { $in: ["paid", "refund_pending"] } },
+    ],
+  });
+  if (blocking) {
+    throw httpError(
+      409,
+      "Batch has confirmed or fulfilled orders and cannot be deleted",
+    );
+  }
+
+  const result = await Batch.deleteOne({ _id: id });
+  if (result.deletedCount === 0) {
+    throw httpError(404, "Batch not found");
+  }
 }
