@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "test": "vitest run --passWithNoTests --exclude \"**/dist/**\""
+    "test": "vitest run --passWithNoTests --exclude \"**/dist/**\"",
+    "seed:admin": "tsx src/scripts/seedAdmin.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.30",
