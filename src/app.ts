@@ -7,6 +7,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
+import batchRouter from "./modules/batch/batch.route.js";
 import cropRouter from "./modules/crop/crop.route.js";
 import userRouter, { adminUserRouter } from "./modules/user/user.route.js";
 
@@ -39,6 +40,7 @@ app.get("/health", (_req, res) => {
 app.use("/api/crops", cropRouter);
 app.use("/api/users", userRouter);
 app.use("/api/admin/users", adminUserRouter);
+app.use("/api/batches", batchRouter);
 
 // 404 for unknown routes
 app.use((_req, res) => {
