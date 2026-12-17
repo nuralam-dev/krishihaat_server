@@ -5,6 +5,7 @@ import type {
   CreateBatchBody,
   IdParams,
   ListBatchesQuery,
+  MyBatchesQuery,
   UpdateBatchBody,
   UpdateStatusBody,
 } from "./batch.validation.js";
@@ -91,6 +92,17 @@ export async function listBatches(_req: Request, res: Response): Promise<void> {
   res
     .status(200)
     .json({ success: true, message: "Batches retrieved", ...result });
+}
+
+export async function myBatches(req: Request, res: Response): Promise<void> {
+  const email = req.user?.email;
+  if (!email) {
+    res.status(401).json({ success: false, message: "Authentication required" });
+    return;
+  }
+  const { query } = validated<{ query: MyBatchesQuery }>(res);
+  const result = await batchService.listMyBatches(email, query);
+  res.status(200).json({ success: true, message: "Operator batches retrieved", ...result });
 }
 
 export async function latestBatches(

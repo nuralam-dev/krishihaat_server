@@ -15,7 +15,9 @@
     "format": "prettier --write .",
     "test": "vitest run --passWithNoTests --exclude \"**/dist/**\"",
     "seed:admin": "tsx src/scripts/seedAdmin.ts",
-    "seed:demo": "tsx src/scripts/seedDemo.ts"
+    "seed:demo": "tsx src/scripts/seedDemo.ts",
+    "cleanup:demo": "tsx src/scripts/cleanupDemo.ts",
+    "seed:images": "tsx src/scripts/updateDemoImages.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.30",

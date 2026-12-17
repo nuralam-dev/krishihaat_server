@@ -3,7 +3,7 @@ import "dotenv/config";
 import { z } from "zod";
 
 // Validate only the variables the server needs right now. Future API
-// credentials (SSLCommerz, Gemini, ImgBB) are intentionally not required.
+// credentials (SSLCommerz, Gemini) are intentionally not required.
 const envSchema = z
   .object({
     PORT: z.coerce.number().int().default(5000),
@@ -24,6 +24,7 @@ const envSchema = z
     // Google OAuth is optional, but the pair must always be provided together.
     GOOGLE_CLIENT_ID: z.string().default(""),
     GOOGLE_CLIENT_SECRET: z.string().default(""),
+    IMGBB_API_KEY: z.string().trim().optional(),
   })
   .refine(
     (data) => Boolean(data.GOOGLE_CLIENT_ID) === Boolean(data.GOOGLE_CLIENT_SECRET),

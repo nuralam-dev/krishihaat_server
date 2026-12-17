@@ -10,6 +10,7 @@ import type { BatchStatus, IBatch } from "./batch.interface.js";
 import type {
   CreateBatchBody,
   ListBatchesQuery,
+  MyBatchesQuery,
   UpdateBatchBody,
   UpdateStatusBody,
 } from "./batch.validation.js";
@@ -261,6 +262,22 @@ export async function updateBatchStatus(
 
 const publicProjection = { operatorEmail: 0 };
 const pageSize = 9;
+
+export async function listMyBatches(operatorEmail: string, query: MyBatchesQuery) {
+  const filter = { operatorEmail };
+  const [data, total] = await Promise.all([
+    Batch.find(filter, publicProjection)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((query.page - 1) * query.limit)
+      .limit(query.limit)
+      .lean(),
+    Batch.countDocuments(filter),
+  ]);
+  return {
+    data,
+    meta: { page: query.page, limit: query.limit, total, totalPages: Math.ceil(total / query.limit) },
+  };
+}
 
 export async function listBatches(query: ListBatchesQuery) {
   const filter: mongoose.QueryFilter<IBatch> = { status: "open" };

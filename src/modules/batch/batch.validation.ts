@@ -105,7 +105,16 @@ export const listBatchesSchema = z.object({
 });
 
 export const latestBatchesSchema = z.object({ query: z.strictObject({}) });
+export const myBatchesSchema = z.object({
+  query: z.strictObject({
+    page: z.string().regex(/^[1-9]\d*$/, "Page must be a positive integer").transform(Number)
+      .pipe(z.number().int().max(Math.floor(Number.MAX_SAFE_INTEGER / 50))).default(1),
+    limit: z.string().regex(/^[1-9]\d*$/, "Limit must be a positive integer").transform(Number)
+      .pipe(z.number().int().max(50)).default(9),
+  }),
+});
 export const batchDetailSchema = idParamsSchema.extend({
   query: z.strictObject({}),
 });
 export type ListBatchesQuery = z.infer<typeof listBatchesSchema>["query"];
+export type MyBatchesQuery = z.infer<typeof myBatchesSchema>["query"];

@@ -1,6 +1,7 @@
 import { Router } from "express";
 
 import { requireAuth } from "../../middlewares/requireAuth.js";
+import { requireRole } from "../../middlewares/requireRole.js";
 import { requireVerifiedOperator } from "../../middlewares/requireVerifiedOperator.js";
 import { validateRequest } from "../../middlewares/validateRequest.js";
 import * as batchController from "./batch.controller.js";
@@ -8,6 +9,7 @@ import {
   batchDetailSchema,
   latestBatchesSchema,
   listBatchesSchema,
+  myBatchesSchema,
   createBatchSchema,
   idParamsSchema,
   updateBatchSchema,
@@ -25,6 +27,13 @@ router.get(
   "/latest",
   validateRequest(latestBatchesSchema),
   batchController.latestBatches,
+);
+router.get(
+  "/my-batches",
+  requireAuth,
+  requireRole("operator"),
+  validateRequest(myBatchesSchema),
+  batchController.myBatches,
 );
 router.get(
   "/:id",
