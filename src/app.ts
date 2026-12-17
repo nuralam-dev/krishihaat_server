@@ -9,6 +9,7 @@ import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
 import batchRouter from "./modules/batch/batch.route.js";
 import cropRouter from "./modules/crop/crop.route.js";
+import orderRouter from "./modules/order/order.route.js";
 import userRouter, { adminUserRouter } from "./modules/user/user.route.js";
 
 const app = express();
@@ -41,6 +42,7 @@ app.use("/api/crops", cropRouter);
 app.use("/api/users", userRouter);
 app.use("/api/admin/users", adminUserRouter);
 app.use("/api/batches", batchRouter);
+app.use("/api/orders", orderRouter);
 
 // 404 for unknown routes
 app.use((_req, res) => {
