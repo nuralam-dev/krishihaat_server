@@ -9,7 +9,7 @@ function isFutureHarvestDate(date: Date): boolean {
   return dhakaDay.format(date) > dhakaDay.format(new Date());
 }
 
-const batchId = z.string().regex(/^[0-9a-f]{24}$/, "Invalid batch id");
+const batchId = z.string().regex(/^[0-9a-f]{24}$/i, "Invalid batch id");
 
 // Strict object: ownership, status and stock fields are derived by the
 // server, so any client-supplied value for them is rejected.
@@ -74,3 +74,38 @@ export type UpdateBatchBody = z.infer<typeof updateBatchSchema>["body"];
 export type UpdateBatchParams = z.infer<typeof updateBatchSchema>["params"];
 export type IdParams = z.infer<typeof idParamsSchema>["params"];
 export type UpdateStatusBody = z.infer<typeof updateStatusSchema>["body"];
+
+export const listBatchesSchema = z.object({
+  query: z.strictObject({
+    page: z
+      .string()
+      .regex(/^[1-9]\d*$/, "Page must be a positive integer")
+      .transform(Number)
+      .pipe(
+        z
+          .number()
+          .int()
+          .max(Math.floor(Number.MAX_SAFE_INTEGER / 9)),
+      )
+      .default(1),
+    search: z.string().trim().max(160).optional(),
+    category: z
+      .enum([
+        "Fruit",
+        "Vegetable",
+        "Rice & Grain",
+        "Fish",
+        "Honey & Dairy",
+        "Spice",
+      ])
+      .optional(),
+    district: z.enum(BANGLADESH_DISTRICTS).optional(),
+    sort: z.enum(["price-asc", "price-desc", "harvest-asc"]).optional(),
+  }),
+});
+
+export const latestBatchesSchema = z.object({ query: z.strictObject({}) });
+export const batchDetailSchema = idParamsSchema.extend({
+  query: z.strictObject({}),
+});
+export type ListBatchesQuery = z.infer<typeof listBatchesSchema>["query"];

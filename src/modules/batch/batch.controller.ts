@@ -4,6 +4,7 @@ import * as batchService from "./batch.service.js";
 import type {
   CreateBatchBody,
   IdParams,
+  ListBatchesQuery,
   UpdateBatchBody,
   UpdateStatusBody,
 } from "./batch.validation.js";
@@ -82,4 +83,28 @@ export async function updateStatus(req: Request, res: Response): Promise<void> {
   res
     .status(200)
     .json({ success: true, message: "Batch status updated", data: batch });
+}
+
+export async function listBatches(_req: Request, res: Response): Promise<void> {
+  const { query } = validated<{ query: ListBatchesQuery }>(res);
+  const result = await batchService.listBatches(query);
+  res
+    .status(200)
+    .json({ success: true, message: "Batches retrieved", ...result });
+}
+
+export async function latestBatches(
+  _req: Request,
+  res: Response,
+): Promise<void> {
+  const data = await batchService.latestBatches();
+  res
+    .status(200)
+    .json({ success: true, message: "Latest batches retrieved", data });
+}
+
+export async function getBatch(_req: Request, res: Response): Promise<void> {
+  const { params } = validated<{ params: IdParams }>(res);
+  const data = await batchService.getBatch(params.id);
+  res.status(200).json({ success: true, message: "Batch retrieved", data });
 }

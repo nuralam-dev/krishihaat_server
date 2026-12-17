@@ -9,6 +9,7 @@ import { Batch } from "./batch.model.js";
 import type { BatchStatus, IBatch } from "./batch.interface.js";
 import type {
   CreateBatchBody,
+  ListBatchesQuery,
   UpdateBatchBody,
   UpdateStatusBody,
 } from "./batch.validation.js";
@@ -256,4 +257,71 @@ export async function updateBatchStatus(
   } finally {
     await session.endSession();
   }
+}
+
+const publicProjection = { operatorEmail: 0 };
+const pageSize = 9;
+
+export async function listBatches(query: ListBatchesQuery) {
+  const filter: mongoose.QueryFilter<IBatch> = { status: "open" };
+  if (query.search) {
+    const escaped = query.search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const search = new RegExp(escaped, "i");
+    filter.$or = [{ title: search }, { cropName: search }];
+  }
+  if (query.category) filter.category = query.category;
+  if (query.district) filter.district = query.district;
+
+  const sorts: Record<
+    NonNullable<ListBatchesQuery["sort"]>,
+    Record<string, mongoose.SortOrder>
+  > = {
+    "price-asc": { pricePerKg: 1, _id: -1 },
+    "price-desc": { pricePerKg: -1, _id: -1 },
+    "harvest-asc": { harvestDate: 1, _id: -1 },
+  };
+  const sort = query.sort
+    ? sorts[query.sort]
+    : { createdAt: -1 as const, _id: -1 as const };
+  const [data, total] = await Promise.all([
+    Batch.find(filter, publicProjection)
+      .sort(sort)
+      .skip((query.page - 1) * pageSize)
+      .limit(pageSize)
+      .lean(),
+    Batch.countDocuments(filter),
+  ]);
+  return {
+    data,
+    meta: { page: query.page, total, totalPages: Math.ceil(total / pageSize) },
+  };
+}
+
+export async function latestBatches() {
+  // Harvest dates represent calendar days; today's harvest remains eligible
+  // until midnight in Asia/Dhaka (UTC+06:00).
+  const day = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Dhaka",
+  }).format(new Date());
+  const startOfToday = new Date(`${day}T00:00:00+06:00`);
+  return Batch.find(
+    {
+      status: "open",
+      availableKg: { $gt: 0 },
+      harvestDate: { $gte: startOfToday },
+    },
+    publicProjection,
+  )
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(6)
+    .lean();
+}
+
+export async function getBatch(batchId: string) {
+  const batch = await Batch.findById(
+    toObjectId(batchId),
+    publicProjection,
+  ).lean();
+  if (!batch) throw httpError(404, "Batch not found");
+  return batch;
 }

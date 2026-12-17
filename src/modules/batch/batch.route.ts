@@ -5,6 +5,9 @@ import { requireVerifiedOperator } from "../../middlewares/requireVerifiedOperat
 import { validateRequest } from "../../middlewares/validateRequest.js";
 import * as batchController from "./batch.controller.js";
 import {
+  batchDetailSchema,
+  latestBatchesSchema,
+  listBatchesSchema,
   createBatchSchema,
   idParamsSchema,
   updateBatchSchema,
@@ -12,6 +15,22 @@ import {
 } from "./batch.validation.js";
 
 const router = Router();
+
+router.get(
+  "/",
+  validateRequest(listBatchesSchema),
+  batchController.listBatches,
+);
+router.get(
+  "/latest",
+  validateRequest(latestBatchesSchema),
+  batchController.latestBatches,
+);
+router.get(
+  "/:id",
+  validateRequest(batchDetailSchema),
+  batchController.getBatch,
+);
 
 router.post(
   "/",
