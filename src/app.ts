@@ -7,6 +7,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
+import cropRouter from "./modules/crop/crop.route.js";
 
 const app = express();
 
@@ -34,6 +35,8 @@ app.get("/health", (_req, res) => {
   });
 });
 
+app.use("/api/crops", cropRouter);
+
 // 404 for unknown routes
 app.use((_req, res) => {
   res.status(404).json({
@@ -51,8 +54,8 @@ const errorHandler: ErrorRequestHandler = (err, _req, res, next) => {
 
   const rawStatus =
     typeof err === "object" && err !== null
-      ? (err as { status?: unknown; statusCode?: unknown }).status ??
-        (err as { statusCode?: unknown }).statusCode
+      ? ((err as { status?: unknown; statusCode?: unknown }).status ??
+        (err as { statusCode?: unknown }).statusCode)
       : undefined;
 
   const status =
