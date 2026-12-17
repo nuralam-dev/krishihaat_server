@@ -36,6 +36,13 @@ router.get(
   batchController.myBatches,
 );
 router.get(
+  "/my-batches/:id",
+  requireAuth,
+  requireRole("operator"),
+  validateRequest(batchDetailSchema),
+  batchController.getMyBatch,
+);
+router.get(
   "/:id",
   validateRequest(batchDetailSchema),
   batchController.getBatch,

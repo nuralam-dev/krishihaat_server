@@ -342,3 +342,12 @@ export async function getBatch(batchId: string) {
   if (!batch) throw httpError(404, "Batch not found");
   return batch;
 }
+
+export async function getMyBatch(batchId: string, operatorEmail: string) {
+  const batch = await Batch.findOne({
+    _id: toObjectId(batchId),
+    operatorEmail,
+  }, publicProjection).lean();
+  if (!batch) throw httpError(404, "Batch not found");
+  return batch;
+}

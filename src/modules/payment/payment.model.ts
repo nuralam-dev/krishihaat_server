@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 
 import type { IPayment, PaymentAttemptStatus } from "./payment.interface.js";
 
-const statuses: PaymentAttemptStatus[] = ["VALID", "FAILED", "CANCELLED"];
+export const statuses: PaymentAttemptStatus[] = ["VALID", "FAILED", "CANCELLED"];
 
 const paymentSchema = new mongoose.Schema<IPayment>(
   {

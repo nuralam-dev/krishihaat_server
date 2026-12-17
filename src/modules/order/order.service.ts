@@ -3,7 +3,8 @@ import mongoose from "mongoose";
 import { Batch } from "../batch/batch.model.js";
 import * as userService from "../user/user.service.js";
 import { Order } from "./order.model.js";
-import type { CreateOrderBody } from "./order.validation.js";
+import type { IOrder } from "./order.interface.js";
+import type { CreateOrderBody, OperatorOrdersQuery } from "./order.validation.js";
 
 function httpError(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
@@ -87,4 +88,51 @@ export async function createOrder(userId: string, input: CreateOrderBody) {
   } finally {
     await session.endSession();
   }
+}
+
+// Explicitly allowlist operator-facing order snapshots and buyer delivery info.
+const operatorOrderProjection = {
+  _id: 1,
+  batchId: 1,
+  batchTitle: 1,
+  cropName: 1,
+  buyerName: 1,
+  buyerEmail: 1,
+  buyerPhone: 1,
+  deliveryAddress: 1,
+  deliveryDistrict: 1,
+  quantityKg: 1,
+  pricePerKg: 1,
+  deliveryCharge: 1,
+  totalAmount: 1,
+  status: 1,
+  paymentStatus: 1,
+  createdAt: 1,
+};
+
+export async function listOperatorOrders(
+  operatorEmail: string,
+  query: OperatorOrdersQuery,
+) {
+  const filter: mongoose.QueryFilter<IOrder> = { operatorEmail };
+  if (query.status) filter.status = query.status;
+  if (query.paymentStatus) filter.paymentStatus = query.paymentStatus;
+
+  const [data, total] = await Promise.all([
+    Order.find(filter, operatorOrderProjection)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((query.page - 1) * query.limit)
+      .limit(query.limit)
+      .lean(),
+    Order.countDocuments(filter),
+  ]);
+  return {
+    data,
+    meta: {
+      page: query.page,
+      limit: query.limit,
+      total,
+      totalPages: Math.ceil(total / query.limit),
+    },
+  };
 }

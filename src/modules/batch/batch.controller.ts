@@ -120,3 +120,15 @@ export async function getBatch(_req: Request, res: Response): Promise<void> {
   const data = await batchService.getBatch(params.id);
   res.status(200).json({ success: true, message: "Batch retrieved", data });
 }
+
+export async function getMyBatch(req: Request, res: Response): Promise<void> {
+  const email = req.user?.email;
+  if (!email) {
+    res.status(401).json({ success: false, message: "Authentication required" });
+    return;
+  }
+
+  const { params } = validated<{ params: IdParams }>(res);
+  const data = await batchService.getMyBatch(params.id, email);
+  res.status(200).json({ success: true, data });
+}

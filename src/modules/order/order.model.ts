@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 
 import type { IOrder, OrderStatus, PaymentStatus } from "./order.interface.js";
 
-const statuses: OrderStatus[] = [
+export const statuses: OrderStatus[] = [
   "pending",
   "confirmed",
   "dispatched",
@@ -11,7 +11,7 @@ const statuses: OrderStatus[] = [
   "cancelled",
 ];
 
-const paymentStatuses: PaymentStatus[] = ["unpaid", "paid", "refund_pending"];
+export const paymentStatuses: PaymentStatus[] = ["unpaid", "paid", "refund_pending"];
 
 const orderSchema = new mongoose.Schema<IOrder>(
   {

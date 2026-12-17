@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { BANGLADESH_DISTRICTS } from "../../constants/districts.js";
+import { statuses, paymentStatuses } from "./order.model.js";
 
 export const createOrderSchema = z.object({
   body: z.strictObject({
@@ -20,3 +21,20 @@ export const createOrderSchema = z.object({
 });
 
 export type CreateOrderBody = z.infer<typeof createOrderSchema>["body"];
+
+export const operatorOrdersSchema = z.object({
+  query: z.strictObject({
+    page: z.string().regex(/^[1-9]\d*$/, "Page must be a positive integer")
+      .transform(Number)
+      .pipe(z.number().int().max(Math.floor(Number.MAX_SAFE_INTEGER / 50)))
+      .default(1),
+    limit: z.string().regex(/^[1-9]\d*$/, "Limit must be a positive integer")
+      .transform(Number)
+      .pipe(z.number().int().max(50))
+      .default(10),
+    status: z.enum(statuses).optional(),
+    paymentStatus: z.enum(paymentStatuses).optional(),
+  }),
+});
+
+export type OperatorOrdersQuery = z.infer<typeof operatorOrdersSchema>["query"];
