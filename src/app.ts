@@ -8,6 +8,7 @@ import { toNodeHandler } from "better-auth/node";
 import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
 import cropRouter from "./modules/crop/crop.route.js";
+import userRouter, { adminUserRouter } from "./modules/user/user.route.js";
 
 const app = express();
 
@@ -36,6 +37,8 @@ app.get("/health", (_req, res) => {
 });
 
 app.use("/api/crops", cropRouter);
+app.use("/api/users", userRouter);
+app.use("/api/admin/users", adminUserRouter);
 
 // 404 for unknown routes
 app.use((_req, res) => {
