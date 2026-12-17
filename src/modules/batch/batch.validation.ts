@@ -62,7 +62,15 @@ export const idParamsSchema = z.object({
   params: z.object({ id: batchId }),
 });
 
+export const updateStatusSchema = z.object({
+  params: z.object({ id: batchId }),
+  body: z.strictObject({
+    status: z.enum(["dispatched", "delivered", "cancelled"]),
+  }),
+});
+
 export type CreateBatchBody = z.infer<typeof createBatchSchema>["body"];
 export type UpdateBatchBody = z.infer<typeof updateBatchSchema>["body"];
 export type UpdateBatchParams = z.infer<typeof updateBatchSchema>["params"];
 export type IdParams = z.infer<typeof idParamsSchema>["params"];
+export type UpdateStatusBody = z.infer<typeof updateStatusSchema>["body"];

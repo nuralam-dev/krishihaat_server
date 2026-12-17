@@ -8,6 +8,7 @@ import {
   createBatchSchema,
   idParamsSchema,
   updateBatchSchema,
+  updateStatusSchema,
 } from "./batch.validation.js";
 
 const router = Router();
@@ -34,6 +35,14 @@ router.delete(
   requireVerifiedOperator,
   validateRequest(idParamsSchema),
   batchController.deleteBatch,
+);
+
+router.patch(
+  "/:id/status",
+  requireAuth,
+  requireVerifiedOperator,
+  validateRequest(updateStatusSchema),
+  batchController.updateStatus,
 );
 
 export default router;

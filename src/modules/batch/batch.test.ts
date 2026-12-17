@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { once } from "node:events";
 import type { Server } from "node:http";
 
@@ -9,6 +9,7 @@ import app from "../../app.js";
 import { auth } from "../../lib/auth.js";
 import { connectDatabase, db, mongoClient } from "../../config/database.js";
 import { env } from "../../config/env.js";
+import { Order } from "../order/order.model.js";
 
 const stamp = Date.now();
 const emails = {
@@ -31,9 +32,8 @@ const tokens: Record<UserKey, string> = {
   owner: "",
 };
 
-// Fixtures carry this prefix so an interrupted run is swept without ever
-// touching the seeded demo crops or batches.
-const FIXTURE_PREFIX = "S14 Fixture";
+// Cleanup only touches fixtures created by this run.
+const FIXTURE_PREFIX = `S14 Fixture ${stamp}`;
 
 // Batches and orders written directly for the update/delete tests.
 const fixtureBatches: Record<
@@ -92,6 +92,25 @@ function deleteBatch(token: string, id: string) {
   return supertest(app).delete(`/api/batches/${id}`).set(bearer(token));
 }
 
+function patchStatus(token: string, id: string, status: string) {
+  return supertest(app)
+    .patch(`/api/batches/${id}/status`)
+    .set(bearer(token))
+    .send({ status });
+}
+
+async function findOrder(key: string) {
+  return db
+    .collection("orders")
+    .findOne({ _id: new ObjectId(statusOrderIds[key]) });
+}
+
+async function findStatusBatch(key: keyof typeof statusBatchIds) {
+  return db
+    .collection("batches")
+    .findOne({ _id: new ObjectId(statusBatchIds[key]) });
+}
+
 function orderFixture(
   batchId: string,
   status: string,
@@ -121,30 +140,54 @@ function orderFixture(
   };
 }
 
+// Batches and orders that drive the status transition tests.
+const statusBatchIds: Record<
+  "open" | "dispatched" | "cancel" | "foreign" | "race" | "rollback",
+  string
+> = {
+  open: "",
+  dispatched: "",
+  cancel: "",
+  foreign: "",
+  race: "",
+  rollback: "",
+};
+const statusOrderIds: Record<string, string> = {};
+const paymentIds: string[] = [];
+
+function statusBatchFixture(
+  title: string,
+  status: string,
+  operatorEmail: string,
+  operatorName: string,
+  farmName: string,
+) {
+  return {
+    cropId: new ObjectId(cropIds.active),
+    cropName: cropNames.active,
+    title: `${FIXTURE_PREFIX} ${title} ${stamp}`,
+    description: `Status fixture batch ${title}`,
+    image: "https://example.com/status.png",
+    district: "Dhaka",
+    category: "Fruit",
+    harvestDate: new Date(Date.now() + 72 * 3600 * 1000),
+    totalKg: 400,
+    minOrderKg: 10,
+    availableKg: 350,
+    pricePerKg: 50,
+    deliveryCharge: 90,
+    operatorName,
+    operatorEmail,
+    farmName,
+    status,
+    createdAt: new Date(),
+  };
+}
+
 let server: Server | null = null;
 
 beforeAll(async () => {
   await connectDatabase();
-
-  const stale = await db
-    .collection("users")
-    .find({ email: /^s1[45]-/ }, { projection: { _id: 1 } })
-    .toArray();
-  if (stale.length > 0) {
-    const staleIds = stale.map((doc) => doc._id);
-    await db.collection("account").deleteMany({ userId: { $in: staleIds } });
-    await db.collection("session").deleteMany({ userId: { $in: staleIds } });
-    await db.collection("users").deleteMany({ _id: { $in: staleIds } });
-  }
-  await db
-    .collection("crops")
-    .deleteMany({ name: new RegExp(`^${FIXTURE_PREFIX}`) });
-  await db
-    .collection("batches")
-    .deleteMany({ title: new RegExp(`^${FIXTURE_PREFIX}`) });
-  await db
-    .collection("orders")
-    .deleteMany({ batchTitle: new RegExp(`^${FIXTURE_PREFIX} Order`) });
 
   await auth.api.signUpEmail({
     body: {
@@ -331,6 +374,133 @@ beforeAll(async () => {
     ...Object.values(orderDocs.insertedIds).map((id) => String(id)),
   );
 
+  const statusBatchDocs = await db
+    .collection("batches")
+    .insertMany([
+      statusBatchFixture(
+        "Status Open",
+        "open",
+        emails.owner,
+        "S15 Owner",
+        "S15 Owner Farm",
+      ),
+      statusBatchFixture(
+        "Status Dispatched",
+        "dispatched",
+        emails.owner,
+        "S15 Owner",
+        "S15 Owner Farm",
+      ),
+      statusBatchFixture(
+        "Status Cancel",
+        "open",
+        emails.owner,
+        "S15 Owner",
+        "S15 Owner Farm",
+      ),
+      statusBatchFixture(
+        "Status Foreign",
+        "open",
+        emails.operator,
+        "S14 Operator",
+        "S14 Farm",
+      ),
+      statusBatchFixture(
+        "Status Race",
+        "open",
+        emails.owner,
+        "S15 Owner",
+        "S15 Owner Farm",
+      ),
+      statusBatchFixture(
+        "Status Rollback",
+        "open",
+        emails.owner,
+        "S15 Owner",
+        "S15 Owner Farm",
+      ),
+    ]);
+  statusBatchIds.open = String(statusBatchDocs.insertedIds[0]);
+  statusBatchIds.dispatched = String(statusBatchDocs.insertedIds[1]);
+  statusBatchIds.cancel = String(statusBatchDocs.insertedIds[2]);
+  statusBatchIds.foreign = String(statusBatchDocs.insertedIds[3]);
+  statusBatchIds.race = String(statusBatchDocs.insertedIds[4]);
+  statusBatchIds.rollback = String(statusBatchDocs.insertedIds[5]);
+
+  const statusOrderDocs = await db
+    .collection("orders")
+    .insertMany([
+      orderFixture(statusBatchIds.open, "confirmed", "unpaid", 601),
+      orderFixture(statusBatchIds.open, "pending", "paid", 602),
+      orderFixture(statusBatchIds.open, "pending", "unpaid", 603),
+      orderFixture(statusBatchIds.dispatched, "dispatched", "paid", 604),
+      orderFixture(statusBatchIds.dispatched, "pending", "paid", 605),
+      orderFixture(statusBatchIds.dispatched, "pending", "unpaid", 606),
+      orderFixture(statusBatchIds.cancel, "confirmed", "paid", 607),
+      orderFixture(statusBatchIds.cancel, "pending", "paid", 608),
+      orderFixture(statusBatchIds.cancel, "pending", "unpaid", 609),
+      orderFixture(statusBatchIds.race, "pending", "unpaid", 610),
+      orderFixture(statusBatchIds.rollback, "pending", "unpaid", 611),
+      orderFixture(statusBatchIds.rollback, "confirmed", "paid", 612),
+      orderFixture(statusBatchIds.race, "confirmed", "paid", 613),
+      orderFixture(statusBatchIds.cancel, "confirmed", "unpaid", 614),
+      orderFixture(statusBatchIds.dispatched, "dispatched", "unpaid", 615),
+    ]);
+  const statusOrderKeys = [
+    "openConfirmedUnpaid",
+    "openPendingPaid",
+    "openPendingUnpaid",
+    "dispDispatchedPaid",
+    "dispPendingPaid",
+    "dispPendingUnpaid",
+    "cancelConfirmedPaid",
+    "cancelPendingPaid",
+    "cancelPendingUnpaid",
+    "racePendingUnpaid",
+    "rollbackPendingUnpaid",
+    "rollbackConfirmedPaid",
+    "raceConfirmedPaid",
+    "cancelConfirmedUnpaid",
+    "dispDispatchedUnpaid",
+  ] as const;
+  statusOrderKeys.forEach((key, index) => {
+    statusOrderIds[key] = String(
+      Object.values(statusOrderDocs.insertedIds)[index],
+    );
+  });
+
+  const paymentDocs = await db.collection("payments").insertMany([
+    {
+      orderId: new ObjectId(statusOrderIds.cancelConfirmedPaid),
+      batchId: new ObjectId(statusBatchIds.cancel),
+      tranId: `S16-${stamp}-1`,
+      valId: `VAL-S16-${stamp}-1`,
+      amount: 1180,
+      currency: "BDT",
+      status: "VALID",
+      buyerEmail: "s15-buyer-607@example.com",
+      operatorEmail: emails.owner,
+      cropName: cropNames.active,
+      createdAt: new Date(),
+    },
+    {
+      orderId: new ObjectId(statusOrderIds.openPendingPaid),
+      batchId: new ObjectId(statusBatchIds.open),
+      tranId: `S16-${stamp}-2`,
+      valId: `VAL-S16-${stamp}-2`,
+      amount: 1180,
+      currency: "BDT",
+      status: "VALID",
+      buyerEmail: "s15-buyer-602@example.com",
+      operatorEmail: emails.owner,
+      cropName: cropNames.active,
+      createdAt: new Date(),
+    },
+  ]);
+  paymentIds.push(
+    ...Object.values(paymentDocs.insertedIds).map((id) => String(id)),
+  );
+
   const origin = new URL(env.BETTER_AUTH_URL);
   const port =
     origin.port !== ""
@@ -361,6 +531,9 @@ afterAll(async () => {
   await db
     .collection("orders")
     .deleteMany({ batchTitle: new RegExp(`^${FIXTURE_PREFIX} Order`) });
+  await db.collection("payments").deleteMany({
+    _id: { $in: paymentIds.map((id) => new ObjectId(id)) },
+  });
   await db
     .collection("crops")
     .deleteMany({ name: new RegExp(`^${FIXTURE_PREFIX}`) });
@@ -778,5 +951,338 @@ describe("batch deletion", () => {
       fixtureBatches.pendingOrder,
     ).expect(404);
     expect(res.body).toEqual({ success: false, message: "Batch not found" });
+  });
+});
+
+describe("batch status RBAC", () => {
+  it("requires authentication", async () => {
+    const res = await supertest(app)
+      .patch(`/api/batches/${statusBatchIds.open}/status`)
+      .send({ status: "dispatched" })
+      .expect(401);
+    expect(res.body).toEqual({
+      success: false,
+      message: "Authentication required",
+    });
+  });
+
+  it("rejects non-operators and unverified operators", async () => {
+    await patchStatus(tokens.user, statusBatchIds.open, "dispatched").expect(
+      403,
+    );
+    await patchStatus(tokens.pending, statusBatchIds.open, "dispatched").expect(
+      403,
+    );
+  });
+
+  it("forbids transitioning another operator's batch", async () => {
+    const res = await patchStatus(
+      tokens.owner,
+      statusBatchIds.foreign,
+      "dispatched",
+    ).expect(403);
+    expect(res.body).toEqual({ success: false, message: "Forbidden" });
+
+    const stored = await findStatusBatch("foreign");
+    expect(stored?.status).toBe("open");
+  });
+});
+
+describe("batch status validation", () => {
+  it("rejects an invalid id with 400 and a missing batch with 404", async () => {
+    await patchStatus(tokens.owner, "not-an-id", "dispatched").expect(400);
+
+    const res = await patchStatus(
+      tokens.owner,
+      new ObjectId().toHexString(),
+      "dispatched",
+    ).expect(404);
+    expect(res.body).toEqual({ success: false, message: "Batch not found" });
+  });
+
+  it("rejects a status outside the allowed set", async () => {
+    const res = await patchStatus(tokens.owner, statusBatchIds.open, "open");
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe("Validation failed");
+    expect(res.body.errors).toEqual([
+      { path: "body.status", message: expect.any(String) },
+    ]);
+  });
+
+  it("rejects extra fields in the body", async () => {
+    const res = await supertest(app)
+      .patch(`/api/batches/${statusBatchIds.open}/status`)
+      .set(bearer(tokens.owner))
+      .send({ status: "dispatched", availableKg: 0 })
+      .expect(400);
+    expect(JSON.stringify(res.body)).toContain("availableKg");
+  });
+});
+
+describe("batch status transitions", () => {
+  it.each([
+    ["open", "delivered"],
+    ["dispatched", "dispatched"],
+    ["dispatched", "cancelled"],
+    ["delivered", "dispatched"],
+    ["delivered", "delivered"],
+    ["delivered", "cancelled"],
+    ["cancelled", "dispatched"],
+    ["cancelled", "delivered"],
+    ["cancelled", "cancelled"],
+  ])("rejects %s → %s without changing the batch", async (from, to) => {
+    const { insertedId } = await db
+      .collection("batches")
+      .insertOne(
+        statusBatchFixture(
+          `Invalid ${from} to ${to}`,
+          from,
+          emails.owner,
+          "S15 Owner",
+          "S15 Owner Farm",
+        ),
+      );
+    const before = await db.collection("batches").findOne({ _id: insertedId });
+    await patchStatus(tokens.owner, String(insertedId), to).expect(409);
+    expect(await db.collection("batches").findOne({ _id: insertedId })).toEqual(
+      before,
+    );
+  });
+
+  it("moves an open batch to dispatched and propagates to orders", async () => {
+    const res = await patchStatus(
+      tokens.owner,
+      statusBatchIds.open,
+      "dispatched",
+    ).expect(200);
+    expect(res.body).toEqual({
+      success: true,
+      message: "Batch status updated",
+      data: expect.objectContaining({
+        _id: statusBatchIds.open,
+        status: "dispatched",
+        totalKg: 400,
+        availableKg: 350,
+      }),
+    });
+
+    // confirmed and paid orders follow; pending/unpaid ones do not.
+    expect((await findOrder("openConfirmedUnpaid"))?.status).toBe("dispatched");
+    expect((await findOrder("openPendingPaid"))?.status).toBe("dispatched");
+    expect((await findOrder("openPendingUnpaid"))?.status).toBe("pending");
+
+    const stored = await findStatusBatch("open");
+    expect(stored?.totalKg).toBe(400);
+    expect(stored?.availableKg).toBe(350);
+  });
+
+  it("rejects invalid transitions with 409", async () => {
+    const wrongTarget = await patchStatus(
+      tokens.owner,
+      statusBatchIds.open,
+      "cancelled",
+    ).expect(409);
+    expect(wrongTarget.body.message).toBe(
+      "Cannot change batch status from dispatched to cancelled",
+    );
+
+    const same = await patchStatus(
+      tokens.owner,
+      statusBatchIds.dispatched,
+      "dispatched",
+    ).expect(409);
+    expect(same.body.message).toBe(
+      "Cannot change batch status from dispatched to dispatched",
+    );
+
+    const fromOpen = await patchStatus(
+      tokens.owner,
+      statusBatchIds.cancel,
+      "delivered",
+    ).expect(409);
+    expect(fromOpen.body.message).toBe(
+      "Cannot change batch status from open to delivered",
+    );
+  });
+
+  it("moves a dispatched batch to delivered and follows its orders", async () => {
+    await patchStatus(
+      tokens.owner,
+      statusBatchIds.dispatched,
+      "delivered",
+    ).expect(200);
+
+    expect((await findOrder("dispDispatchedPaid"))?.status).toBe("delivered");
+    expect((await findOrder("dispPendingPaid"))?.status).toBe("delivered");
+    expect((await findOrder("dispDispatchedUnpaid"))?.status).toBe("delivered");
+    expect((await findOrder("dispPendingUnpaid"))?.status).toBe("pending");
+
+    const stored = await findStatusBatch("dispatched");
+    expect(stored?.status).toBe("delivered");
+    expect(stored?.availableKg).toBe(350);
+  });
+
+  it("refuses transitions out of delivered", async () => {
+    const res = await patchStatus(
+      tokens.owner,
+      statusBatchIds.dispatched,
+      "dispatched",
+    ).expect(409);
+    expect(res.body.message).toBe(
+      "Cannot change batch status from delivered to dispatched",
+    );
+  });
+
+  it("cancels an open batch and flags paid orders for refund", async () => {
+    const paymentsBefore = await db
+      .collection("payments")
+      .find({ _id: { $in: paymentIds.map((id) => new ObjectId(id)) } })
+      .toArray();
+
+    const res = await patchStatus(
+      tokens.owner,
+      statusBatchIds.cancel,
+      "cancelled",
+    ).expect(200);
+    expect(res.body.data.status).toBe("cancelled");
+
+    const confirmed = await findOrder("cancelConfirmedPaid");
+    expect(confirmed?.status).toBe("cancelled");
+    expect(confirmed?.paymentStatus).toBe("refund_pending");
+
+    expect(await findOrder("cancelConfirmedUnpaid")).toMatchObject({
+      status: "cancelled",
+      paymentStatus: "refund_pending",
+    });
+
+    const pendingPaid = await findOrder("cancelPendingPaid");
+    expect(pendingPaid?.status).toBe("cancelled");
+    expect(pendingPaid?.paymentStatus).toBe("refund_pending");
+
+    const pendingUnpaid = await findOrder("cancelPendingUnpaid");
+    expect(pendingUnpaid?.status).toBe("cancelled");
+    expect(pendingUnpaid?.paymentStatus).toBe("unpaid");
+
+    // Payment records and stock are never touched by a status change.
+    const paymentsAfter = await db
+      .collection("payments")
+      .find({ _id: { $in: paymentIds.map((id) => new ObjectId(id)) } })
+      .toArray();
+    expect(paymentsAfter).toEqual(paymentsBefore);
+
+    const stored = await findStatusBatch("cancel");
+    expect(stored?.totalKg).toBe(400);
+    expect(stored?.availableKg).toBe(350);
+  });
+
+  it("refuses transitions out of cancelled", async () => {
+    const res = await patchStatus(
+      tokens.owner,
+      statusBatchIds.cancel,
+      "dispatched",
+    ).expect(409);
+    expect(res.body.message).toBe(
+      "Cannot change batch status from cancelled to dispatched",
+    );
+  });
+});
+
+describe("batch status concurrency", () => {
+  it("lets exactly one of two racing transitions win", async () => {
+    const results = await Promise.all([
+      patchStatus(tokens.owner, statusBatchIds.race, "dispatched"),
+      patchStatus(tokens.owner, statusBatchIds.race, "dispatched"),
+    ]);
+    const statuses = results.map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 409]);
+
+    const stored = await findStatusBatch("race");
+    expect(stored?.status).toBe("dispatched");
+    expect((await findOrder("racePendingUnpaid"))?.status).toBe("pending");
+    expect((await findOrder("raceConfirmedPaid"))?.status).toBe("dispatched");
+  });
+
+  it("commits only one of competing dispatch and cancellation requests", async () => {
+    const { insertedId } = await db
+      .collection("batches")
+      .insertOne(
+        statusBatchFixture(
+          "Competing transitions",
+          "open",
+          emails.owner,
+          "S15 Owner",
+          "S15 Owner Farm",
+        ),
+      );
+    const { insertedId: orderId } = await db
+      .collection("orders")
+      .insertOne(orderFixture(String(insertedId), "confirmed", "paid", 616));
+    const results = await Promise.all([
+      patchStatus(tokens.owner, String(insertedId), "dispatched"),
+      patchStatus(tokens.owner, String(insertedId), "cancelled"),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    const winner = results.find((result) => result.status === 200)!;
+    const batch = await db.collection("batches").findOne({ _id: insertedId });
+    expect(batch?.status).toBe(winner.body.data.status);
+    expect(
+      await db.collection("orders").findOne({ _id: orderId }),
+    ).toMatchObject({
+      status: batch?.status,
+      paymentStatus: batch?.status === "cancelled" ? "refund_pending" : "paid",
+    });
+  });
+});
+
+describe("batch status rollback", () => {
+  it("rolls the batch back when an order update fails", async () => {
+    const spy = vi
+      .spyOn(Order, "updateMany")
+      .mockRejectedValueOnce(new Error("order write failed"));
+
+    try {
+      const res = await patchStatus(
+        tokens.owner,
+        statusBatchIds.rollback,
+        "dispatched",
+      ).expect(500);
+      expect(res.body).toEqual({
+        success: false,
+        message: "Internal server error",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The batch update was in the same transaction, so it was rolled back.
+    const stored = await findStatusBatch("rollback");
+    expect(stored?.status).toBe("open");
+    expect((await findOrder("rollbackPendingUnpaid"))?.status).toBe("pending");
+  });
+
+  it("rolls back earlier order writes when the second cancellation update fails", async () => {
+    const batchBefore = await findStatusBatch("rollback");
+    const paidBefore = await findOrder("rollbackConfirmedPaid");
+    const unpaidBefore = await findOrder("rollbackPendingUnpaid");
+    const updateMany = Order.updateMany.bind(Order);
+    const spy = vi
+      .spyOn(Order, "updateMany")
+      .mockImplementationOnce(updateMany)
+      .mockRejectedValueOnce(new Error("second order write failed"));
+
+    try {
+      await patchStatus(
+        tokens.owner,
+        statusBatchIds.rollback,
+        "cancelled",
+      ).expect(500);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(await findStatusBatch("rollback")).toEqual(batchBefore);
+    expect(await findOrder("rollbackConfirmedPaid")).toEqual(paidBefore);
+    expect(await findOrder("rollbackPendingUnpaid")).toEqual(unpaidBefore);
   });
 });

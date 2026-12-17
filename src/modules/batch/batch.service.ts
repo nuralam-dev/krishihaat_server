@@ -1,11 +1,17 @@
 import { ObjectId } from "mongodb";
+import type mongoose from "mongoose";
 
+import { mongoClient } from "../../config/database.js";
 import { Crop } from "../crop/crop.model.js";
 import { Order } from "../order/order.model.js";
 import * as userService from "../user/user.service.js";
 import { Batch } from "./batch.model.js";
-import type { IBatch } from "./batch.interface.js";
-import type { CreateBatchBody, UpdateBatchBody } from "./batch.validation.js";
+import type { BatchStatus, IBatch } from "./batch.interface.js";
+import type {
+  CreateBatchBody,
+  UpdateBatchBody,
+  UpdateStatusBody,
+} from "./batch.validation.js";
 
 function httpError(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
@@ -161,5 +167,93 @@ export async function deleteBatch(
   const result = await Batch.deleteOne({ _id: id });
   if (result.deletedCount === 0) {
     throw httpError(404, "Batch not found");
+  }
+}
+
+const allowedTransitions: Partial<Record<BatchStatus, BatchStatus[]>> = {
+  open: ["dispatched", "cancelled"],
+  dispatched: ["delivered"],
+};
+
+// The shared client is created from mongoose's own driver copy, so its
+// sessions are mongoose's ClientSession type, not the top-level package's.
+type TransactionSession = mongoose.mongo.ClientSession;
+
+// Order states that follow a batch transition. Everything else keeps the
+// state it already has.
+async function propagateOrders(
+  batchId: ObjectId,
+  status: BatchStatus,
+  session: TransactionSession,
+): Promise<void> {
+  if (status === "dispatched") {
+    await Order.updateMany(
+      { batchId, $or: [{ status: "confirmed" }, { paymentStatus: "paid" }] },
+      { $set: { status: "dispatched" } },
+      { session },
+    );
+    return;
+  }
+
+  if (status === "delivered") {
+    await Order.updateMany(
+      { batchId, $or: [{ status: "dispatched" }, { paymentStatus: "paid" }] },
+      { $set: { status: "delivered" } },
+      { session },
+    );
+    return;
+  }
+
+  // cancelled: money that may have to come back is flagged for a refund,
+  // never refunded here - the gateway call belongs to the payment module.
+  await Order.updateMany(
+    { batchId, $or: [{ status: "confirmed" }, { paymentStatus: "paid" }] },
+    { $set: { status: "cancelled", paymentStatus: "refund_pending" } },
+    { session },
+  );
+  await Order.updateMany(
+    { batchId, status: "pending", paymentStatus: "unpaid" },
+    { $set: { status: "cancelled" } },
+    { session },
+  );
+}
+
+export async function updateBatchStatus(
+  batchId: string,
+  operatorEmail: string,
+  nextStatus: UpdateStatusBody["status"],
+): Promise<IBatch> {
+  const { id, batch } = await findOwnBatch(batchId, operatorEmail);
+
+  if (!allowedTransitions[batch.status]?.includes(nextStatus)) {
+    throw httpError(
+      409,
+      `Cannot change batch status from ${batch.status} to ${nextStatus}`,
+    );
+  }
+
+  const session = mongoClient.startSession() as unknown as TransactionSession;
+  try {
+    const updated = await session.withTransaction(async () => {
+      // The filter repeats the status read above, so a batch that changed
+      // in the meantime never receives a stale transition.
+      const doc = await Batch.findOneAndUpdate(
+        { _id: id, operatorEmail, status: batch.status },
+        { $set: { status: nextStatus } },
+        { session, returnDocument: "after" },
+      );
+      if (!doc) {
+        throw httpError(409, "Batch status changed while it was being updated");
+      }
+      await propagateOrders(id, nextStatus, session);
+      return doc;
+    });
+
+    if (!updated) {
+      throw httpError(409, "Batch status changed while it was being updated");
+    }
+    return updated.toObject();
+  } finally {
+    await session.endSession();
   }
 }
