@@ -4,11 +4,49 @@ import { z } from "zod";
 
 import { sslCommerzConfigSchema } from "../modules/payment/payment.config.js";
 
+const stripeConfigSchema = z
+  .object({
+    STRIPE_SECRET_KEY: z
+      .string()
+      .trim()
+      .default("")
+      .refine(
+        (value) => value === "" || /^sk_test_[a-zA-Z0-9]+$/.test(value),
+        "STRIPE_SECRET_KEY must be a test-mode sk_test_ key",
+      ),
+    STRIPE_WEBHOOK_SECRET: z.string().trim().default(""),
+    STRIPE_CHECKOUT_ENABLED: z
+      .union([
+        z.boolean(),
+        z.enum(["true", "false"]).transform((value) => value === "true"),
+      ])
+      .default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (data.STRIPE_CHECKOUT_ENABLED) {
+      for (const key of [
+        "STRIPE_SECRET_KEY",
+        "STRIPE_WEBHOOK_SECRET",
+      ] as const) {
+        if (!data[key]) {
+          ctx.addIssue({
+            code: "custom",
+            path: [key],
+            message:
+              "Stripe secret key and webhook secret are required when checkout is enabled",
+          });
+        }
+      }
+    }
+  });
+
 // Integrations may be omitted; supplied configuration must be valid.
 const envSchema = z
   .object({
     PORT: z.coerce.number().int().default(5000),
-    NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+    NODE_ENV: z
+      .enum(["development", "test", "production"])
+      .default("development"),
     CLIENT_URL: z.url().default("http://localhost:3000"),
     MONGODB_URI: z
       .string()
@@ -27,16 +65,23 @@ const envSchema = z
     GOOGLE_CLIENT_SECRET: z.string().default(""),
     IMGBB_API_KEY: z.string().trim().optional(),
     GEMINI_API_KEY: z.string().trim().optional(),
-    GEMINI_MODEL: z.string().trim().regex(/^[a-zA-Z0-9._/-]*$/).optional(),
+    GEMINI_MODEL: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9._/-]*$/)
+      .optional(),
   })
   .refine(
-    (data) => Boolean(data.GOOGLE_CLIENT_ID) === Boolean(data.GOOGLE_CLIENT_SECRET),
+    (data) =>
+      Boolean(data.GOOGLE_CLIENT_ID) === Boolean(data.GOOGLE_CLIENT_SECRET),
     {
-      message: "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be provided together",
+      message:
+        "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be provided together",
       path: ["GOOGLE_CLIENT_ID"],
     },
   )
-  .and(sslCommerzConfigSchema);
+  .and(sslCommerzConfigSchema)
+  .and(stripeConfigSchema);
 
 const parsed = envSchema.safeParse(process.env);
 

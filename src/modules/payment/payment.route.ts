@@ -3,8 +3,9 @@ import { Router } from "express";
 import { requireAuth } from "../../middlewares/requireAuth.js";
 import { requireRole } from "../../middlewares/requireRole.js";
 import { validateRequest } from "../../middlewares/validateRequest.js";
-import { operatorPayments, paymentResult } from "./payment.controller.js";
+import { myPayments, operatorPayments, paymentResult } from "./payment.controller.js";
 import {
+  myPaymentsSchema,
   operatorPaymentsSchema,
   paymentResultSchema,
 } from "./payment.validation.js";
@@ -31,6 +32,14 @@ router.post(
   requireRole("user"),
   validateRequest(paymentInitSchema),
   initPayment,
+);
+
+router.get(
+  "/my-payments",
+  requireAuth,
+  requireRole("user"),
+  validateRequest(myPaymentsSchema),
+  myPayments,
 );
 
 router.get(

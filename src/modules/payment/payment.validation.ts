@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { statuses } from "./payment.model.js";
 
-export const operatorPaymentsSchema = z.object({
+const paymentsHistorySchema = z.object({
   query: z.strictObject({
     page: z
       .string()
@@ -24,6 +24,10 @@ export const operatorPaymentsSchema = z.object({
     status: z.enum(statuses).optional(),
   }),
 });
+
+export const operatorPaymentsSchema = paymentsHistorySchema;
+export const myPaymentsSchema = paymentsHistorySchema;
+export type MyPaymentsQuery = z.infer<typeof myPaymentsSchema>["query"];
 
 export type OperatorPaymentsQuery = z.infer<
   typeof operatorPaymentsSchema
