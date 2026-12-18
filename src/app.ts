@@ -7,6 +7,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
+import aiRouter from "./modules/ai/ai.route.js";
 import batchRouter from "./modules/batch/batch.route.js";
 import cropRouter from "./modules/crop/crop.route.js";
 import dashboardRouter from "./modules/dashboard/dashboard.route.js";
@@ -49,6 +50,7 @@ app.use("/api/orders", orderRouter);
 app.use("/api/payments", paymentRouter);
 app.use("/api/dashboard", dashboardRouter);
 app.use("/api/uploads", uploadRouter);
+app.use("/api/ai", aiRouter);
 
 // 404 for unknown routes
 app.use((_req, res) => {

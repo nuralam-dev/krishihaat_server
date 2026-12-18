@@ -4,7 +4,7 @@ import { Batch } from "../batch/batch.model.js";
 import * as userService from "../user/user.service.js";
 import { Order } from "./order.model.js";
 import type { IOrder } from "./order.interface.js";
-import type { CreateOrderBody, OperatorOrdersQuery } from "./order.validation.js";
+import type { CreateOrderBody, MyOrdersQuery, OperatorOrdersQuery } from "./order.validation.js";
 
 function httpError(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
@@ -120,6 +120,46 @@ export async function listOperatorOrders(
 
   const [data, total] = await Promise.all([
     Order.find(filter, operatorOrderProjection)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((query.page - 1) * query.limit)
+      .limit(query.limit)
+      .lean(),
+    Order.countDocuments(filter),
+  ]);
+  return {
+    data,
+    meta: {
+      page: query.page,
+      limit: query.limit,
+      total,
+      totalPages: Math.ceil(total / query.limit),
+    },
+  };
+}
+
+const myOrderProjection = {
+  _id: 1,
+  batchId: 1,
+  image: 1,
+  batchTitle: 1,
+  cropName: 1,
+  farmName: 1,
+  quantityKg: 1,
+  pricePerKg: 1,
+  deliveryCharge: 1,
+  totalAmount: 1,
+  harvestDate: 1,
+  status: 1,
+  paymentStatus: 1,
+  createdAt: 1,
+};
+
+export async function listMyOrders(buyerEmail: string, query: MyOrdersQuery) {
+  const filter: mongoose.QueryFilter<IOrder> = { buyerEmail };
+  if (query.status) filter.status = query.status;
+
+  const [data, total] = await Promise.all([
+    Order.find(filter, myOrderProjection)
       .sort({ createdAt: -1, _id: -1 })
       .skip((query.page - 1) * query.limit)
       .limit(query.limit)

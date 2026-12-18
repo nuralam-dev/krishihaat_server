@@ -38,3 +38,13 @@ export const operatorOrdersSchema = z.object({
 });
 
 export type OperatorOrdersQuery = z.infer<typeof operatorOrdersSchema>["query"];
+
+export const myOrdersSchema = z.object({
+  query: operatorOrdersSchema.shape.query.pick({
+    page: true,
+    limit: true,
+    status: true,
+  }),
+});
+
+export type MyOrdersQuery = z.infer<typeof myOrdersSchema>["query"];
