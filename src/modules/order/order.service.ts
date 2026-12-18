@@ -72,6 +72,7 @@ export async function createOrder(userId: string, input: CreateOrderBody) {
             buyerPhone: input.buyerPhone,
             deliveryAddress: input.deliveryAddress,
             deliveryDistrict: input.deliveryDistrict,
+            deliveryPostcode: input.deliveryPostcode,
             quantityKg: input.quantityKg,
             pricePerKg: batch.pricePerKg,
             deliveryCharge: batch.deliveryCharge,

@@ -13,6 +13,7 @@ import cropRouter from "./modules/crop/crop.route.js";
 import dashboardRouter from "./modules/dashboard/dashboard.route.js";
 import orderRouter from "./modules/order/order.route.js";
 import paymentRouter from "./modules/payment/payment.route.js";
+import { isPaymentCallbackUrl } from "./modules/payment/payment-callback.http.js";
 import uploadRouter from "./modules/upload/upload.route.js";
 import userRouter, { adminUserRouter } from "./modules/user/user.route.js";
 
@@ -27,13 +28,25 @@ app.use(
     credentials: true,
   }),
 );
-app.use(pinoHttp());
+app.use(
+  pinoHttp({
+    autoLogging: { ignore: (req) => isPaymentCallbackUrl(req.url) },
+  }),
+);
 
 // BetterAuth reads the raw request body itself, so it has to run before
 // express.json() consumes the stream. Express 5 needs the named wildcard.
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
-app.use(express.json());
+const json = express.json();
+app.use((req, res, next) => {
+  // Gateway callbacks have their own bounded form parser and sanitized errors.
+  if (isPaymentCallbackUrl(req.url)) {
+    next();
+    return;
+  }
+  json(req, res, next);
+});
 
 app.get("/health", (_req, res) => {
   res.status(200).json({

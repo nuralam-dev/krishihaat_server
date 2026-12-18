@@ -2,7 +2,9 @@ import "dotenv/config";
 
 import { z } from "zod";
 
-// Optional integration credentials do not prevent the server from starting.
+import { sslCommerzConfigSchema } from "../modules/payment/payment.config.js";
+
+// Integrations may be omitted; supplied configuration must be valid.
 const envSchema = z
   .object({
     PORT: z.coerce.number().int().default(5000),
@@ -33,7 +35,8 @@ const envSchema = z
       message: "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be provided together",
       path: ["GOOGLE_CLIENT_ID"],
     },
-  );
+  )
+  .and(sslCommerzConfigSchema);
 
 const parsed = envSchema.safeParse(process.env);
 

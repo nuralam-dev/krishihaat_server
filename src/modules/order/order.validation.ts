@@ -3,6 +3,11 @@ import { z } from "zod";
 import { BANGLADESH_DISTRICTS } from "../../constants/districts.js";
 import { statuses, paymentStatuses } from "./order.model.js";
 
+export const deliveryPostcodeSchema = z
+  .string({ error: "Delivery postcode is required and must be a string of exactly 4 digits" })
+  .trim()
+  .regex(/^\d{4}$/, "Delivery postcode must contain exactly 4 digits");
+
 export const createOrderSchema = z.object({
   body: z.strictObject({
     batchId: z.string().regex(/^[0-9a-f]{24}$/i, "Invalid batch id"),
@@ -17,6 +22,7 @@ export const createOrderSchema = z.object({
       .min(1, "Delivery address is required")
       .max(500),
     deliveryDistrict: z.enum(BANGLADESH_DISTRICTS),
+    deliveryPostcode: deliveryPostcodeSchema,
   }),
 });
 

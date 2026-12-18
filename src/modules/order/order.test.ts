@@ -63,6 +63,7 @@ function body(batchId: string, overrides: Record<string, unknown> = {}) {
     buyerPhone: "01712345678",
     deliveryAddress: "House 1, Road 2, Dhaka",
     deliveryDistrict: "Dhaka",
+    deliveryPostcode: "1200",
     ...overrides,
   };
 }
@@ -145,6 +146,7 @@ describe("buyer order creation", () => {
         farmName: "Test Farm",
         buyerName: users[0].name,
         buyerEmail: users[0].email,
+        deliveryPostcode: "1200",
         pricePerKg: 12.345,
         deliveryCharge: 7.89,
         quantityKg: 5,
@@ -157,6 +159,7 @@ describe("buyer order creation", () => {
       .collection("orders")
       .findOne({ _id: new ObjectId(result.body.data._id) });
     expect(stored?.totalAmount).toBe(69.62);
+    expect(stored?.deliveryPostcode).toBe("1200");
     await post(body(id, { quantityKg: 20 })).expect(201);
     await post(body(id, { quantityKg: 20 })).expect(201);
     expect(
@@ -169,6 +172,14 @@ describe("buyer order creation", () => {
     await post(body(id, { quantityKg: 4 })).expect(400);
     await post(body(id, { quantityKg: 21 })).expect(409);
     await post(body(await fixture({ availableKg: 0 }))).expect(409);
+  });
+
+  it("trims delivery postcodes and preserves leading zeros in the snapshot", async () => {
+    const id = await fixture();
+    const result = await post(body(id, { deliveryPostcode: " 0123 " })).expect(201);
+    expect(result.body.data.deliveryPostcode).toBe("0123");
+    const stored = await db.collection("orders").findOne({ _id: new ObjectId(result.body.data._id) });
+    expect(stored?.deliveryPostcode).toBe("0123");
   });
 
   it("rejects missing, closed and expired batches with the Dhaka day cutoff", async () => {
@@ -219,6 +230,16 @@ describe("buyer order creation", () => {
     { deliveryAddress: "   " },
     { deliveryAddress: "a".repeat(501) },
     { deliveryDistrict: "Unknown" },
+    { deliveryPostcode: undefined },
+    { deliveryPostcode: null },
+    { deliveryPostcode: 1234 },
+    { deliveryPostcode: "" },
+    { deliveryPostcode: "   " },
+    { deliveryPostcode: "123" },
+    { deliveryPostcode: "12345" },
+    { deliveryPostcode: "12a4" },
+    { deliveryPostcode: "12 34" },
+    { deliveryPostcode: "১২৩৪" },
   ])("validates input %j", async (patch) => {
     await post(body(await fixture(), patch)).expect(400);
   });

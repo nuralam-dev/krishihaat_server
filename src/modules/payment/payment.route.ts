@@ -3,10 +3,35 @@ import { Router } from "express";
 import { requireAuth } from "../../middlewares/requireAuth.js";
 import { requireRole } from "../../middlewares/requireRole.js";
 import { validateRequest } from "../../middlewares/validateRequest.js";
-import { operatorPayments } from "./payment.controller.js";
-import { operatorPaymentsSchema } from "./payment.validation.js";
+import { operatorPayments, paymentResult } from "./payment.controller.js";
+import {
+  operatorPaymentsSchema,
+  paymentResultSchema,
+} from "./payment.validation.js";
+import { initPayment } from "./payment-init.controller.js";
+import { paymentInitSchema } from "./payment-init.validation.js";
+import paymentCallbackRouter from "./payment-callback.route.js";
 
 const router = Router();
+
+// Gateway callbacks authenticate through server-side provider verification.
+router.use(paymentCallbackRouter);
+
+router.get(
+  "/result/:orderId",
+  requireAuth,
+  requireRole("user"),
+  validateRequest(paymentResultSchema),
+  paymentResult,
+);
+
+router.post(
+  "/init",
+  requireAuth,
+  requireRole("user"),
+  validateRequest(paymentInitSchema),
+  initPayment,
+);
 
 router.get(
   "/operator-payments",

@@ -1,8 +1,13 @@
 import mongoose from "mongoose";
 
 import type { IPayment, PaymentAttemptStatus } from "./payment.interface.js";
+import { settlementReasons } from "./checkout-attempt.model.js";
 
-export const statuses: PaymentAttemptStatus[] = ["VALID", "FAILED", "CANCELLED"];
+export const statuses: PaymentAttemptStatus[] = [
+  "VALID",
+  "FAILED",
+  "CANCELLED",
+];
 
 const paymentSchema = new mongoose.Schema<IPayment>(
   {
@@ -79,6 +84,8 @@ const paymentSchema = new mongoose.Schema<IPayment>(
       default: Date.now,
       required: [true, "Created date is required"],
     },
+    settlementOutcome: { type: String, enum: ["settled", "refund_pending"] },
+    settlementReason: { type: String, enum: settlementReasons },
   },
   { collection: "payments" },
 );

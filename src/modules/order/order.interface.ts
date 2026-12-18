@@ -19,6 +19,8 @@ export interface IOrder {
   buyerPhone: string;
   deliveryAddress: string;
   deliveryDistrict: string;
+  // Required on new order requests; optional for stored legacy orders.
+  deliveryPostcode?: string;
   quantityKg: number;
   pricePerKg: number;
   deliveryCharge: number;

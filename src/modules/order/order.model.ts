@@ -75,6 +75,12 @@ const orderSchema = new mongoose.Schema<IOrder>(
       required: [true, "Delivery district is required"],
       trim: true,
     },
+    // Optional for legacy orders; required by the payment gateway at checkout.
+    deliveryPostcode: {
+      type: String,
+      trim: true,
+      match: [/^\d{4}$/, "Delivery postcode must contain exactly 4 digits"],
+    },
     quantityKg: {
       type: Number,
       required: [true, "Quantity is required"],
