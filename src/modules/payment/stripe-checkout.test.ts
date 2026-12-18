@@ -5,11 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const flags = vi.hoisted(() => ({
   STRIPE_CHECKOUT_ENABLED: true,
   CLIENT_URL: "http://localhost:3000/base",
-  SSLCOMMERZ_CHECKOUT_ENABLED: true as boolean | string | undefined,
-  SSLCOMMERZ_STORE_ID: "test-store",
-  SSLCOMMERZ_STORE_PASSWORD: "test-password",
-  SSLCOMMERZ_IS_SANDBOX: "true",
-  SSLCOMMERZ_CALLBACK_BASE_URL: "https://api.example.com",
 }));
 const createSession = vi.hoisted(() => vi.fn());
 vi.mock("./stripe.config.js", () => ({
@@ -20,8 +15,8 @@ vi.mock("./stripe.config.js", () => ({
 vi.mock("../../config/env.js", () => ({ env: flags }));
 vi.mock("./payment.gateway.js", async (original) => ({
   ...(await original<typeof import("./payment.gateway.js")>()),
-  initiatePayment: vi.fn(),
-  assertPaymentGatewayConfigured: vi.fn(),
+  validatePayment: vi.fn(),
+  queryTransaction: vi.fn(),
 }));
 vi.mock("../../middlewares/requireAuth.js", () => ({
   requireAuth: ((req, res, next) => {
@@ -45,17 +40,12 @@ import { Order } from "../order/order.model.js";
 import { Payment } from "./payment.model.js";
 import { CheckoutAttempt } from "./checkout-attempt.model.js";
 import type { ICheckoutAttempt } from "./checkout-attempt.model.js";
-import {
-  initiatePayment,
-  assertPaymentGatewayConfigured,
-} from "./payment.gateway.js";
-import { initOrderPayment } from "./payment-init.service.js";
 import paymentRouter from "./payment.route.js";
+import { validatePayment, queryTransaction } from "./payment.gateway.js";
 import { initStripeCheckout } from "./stripe-checkout.service.js";
 
 const orderId = "507f1f77bcf86cd799439011";
 const buyerEmail = "buyer@example.com";
-const gatewayUrl = "https://sandbox.sslcommerz.com/EasyCheckOut/session-1";
 const records = new Map<string, ICheckoutAttempt>();
 let order: Record<string, unknown> | null;
 let batch: Record<string, unknown> | null;
@@ -97,13 +87,6 @@ async function post(body: unknown = { orderId }, role?: string) {
 beforeEach(() => {
   createSession.mockReset().mockResolvedValue(session());
   flags.STRIPE_CHECKOUT_ENABLED = true;
-  Object.assign(flags, {
-    SSLCOMMERZ_CHECKOUT_ENABLED: true,
-    SSLCOMMERZ_STORE_ID: "test-store",
-    SSLCOMMERZ_STORE_PASSWORD: "test-password",
-    SSLCOMMERZ_IS_SANDBOX: "true",
-    SSLCOMMERZ_CALLBACK_BASE_URL: "https://api.example.com",
-  });
   records.clear();
   order = {
     _id: new mongoose.Types.ObjectId(orderId),
@@ -126,11 +109,6 @@ beforeEach(() => {
     harvestDate: new Date(Date.now() + 86_400_000),
     availableKg: 10,
   };
-  vi.mocked(initiatePayment).mockResolvedValue({
-    sessionKey: "session-1",
-    gatewayUrl,
-  });
-  vi.mocked(assertPaymentGatewayConfigured).mockReset();
   vi.spyOn(Order, "findOne").mockImplementation(((filter: {
     buyerEmail: string;
   }) => ({
@@ -206,9 +184,25 @@ afterEach(() => {
     expect(model.updateOne).not.toHaveBeenCalled();
     expect(model.create).not.toHaveBeenCalled();
   }
+  expect(validatePayment).not.toHaveBeenCalled();
+  expect(queryTransaction).not.toHaveBeenCalled();
   vi.restoreAllMocks();
-  vi.mocked(initiatePayment).mockReset();
 });
+
+function seedLegacyAttempt(state: ICheckoutAttempt["state"] = "ready") {
+  records.set(orderId, {
+    _id: new mongoose.Types.ObjectId(orderId),
+    buyerEmail,
+    tranId: "legacy-transaction",
+    amount: 125.5,
+    currency: "BDT",
+    state,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    sessionKey: "legacy-session",
+    gatewayUrl: "https://sandbox.sslcommerz.com/checkout",
+  });
+}
 
 function session(patch = {}) {
   return {
@@ -330,7 +324,7 @@ describe("Stripe checkout", () => {
     expect(await initStripeCheckout(buyerEmail, orderId)).toEqual(first);
     expect(createSession).toHaveBeenCalledTimes(1);
   });
-  it("serializes simultaneous requests and blocks SSLCommerz", async () => {
+  it("serializes simultaneous Stripe requests", async () => {
     let finish!: (value: ReturnType<typeof session>) => void;
     let started!: () => void;
     const called = new Promise<void>((resolve) => {
@@ -347,19 +341,12 @@ describe("Stripe checkout", () => {
     await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
       { status: 409 },
     );
-    await expect(initOrderPayment(buyerEmail, orderId)).rejects.toMatchObject({
-      status: 409,
-    });
     finish(session());
     await first;
-    await expect(initOrderPayment(buyerEmail, orderId)).rejects.toMatchObject({
-      status: 409,
-    });
-    expect(initiatePayment).not.toHaveBeenCalled();
     expect(createSession).toHaveBeenCalledTimes(1);
   });
   it("can replace a definitively rejected SSLCommerz attempt", async () => {
-    await initOrderPayment(buyerEmail, orderId);
+    seedLegacyAttempt();
     records.get(orderId)!.state = "rejected";
     await initStripeCheckout(buyerEmail, orderId);
     expect(records.get(orderId)).toMatchObject({
@@ -373,12 +360,21 @@ describe("Stripe checkout", () => {
       Object.keys(update.$unset ?? {}).some((key) => setKeys.includes(key)),
     ).toBe(false);
   });
-  it("blocks unresolved legacy SSLCommerz attempts", async () => {
-    await initOrderPayment(buyerEmail, orderId);
+  it.each([
+    "initiating",
+    "ready",
+    "uncertain",
+    "review",
+    "failed",
+    "cancelled",
+  ] as const)("preserves unresolved legacy %s attempts", async (state) => {
+    seedLegacyAttempt(state);
+    const before = { ...records.get(orderId)! };
     await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
       { status: 409 },
     );
     expect(createSession).not.toHaveBeenCalled();
+    expect(records.get(orderId)).toEqual(before);
   });
   it("sanitizes gateway failure and prevents a second request", async () => {
     createSession.mockRejectedValueOnce(new Error("sk_test_secret"));

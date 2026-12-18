@@ -2,26 +2,12 @@ import mongoose from "mongoose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../config/env.js", () => ({
-  env: {
-    SSLCOMMERZ_CHECKOUT_ENABLED: true,
-    SSLCOMMERZ_STORE_ID: "test-store",
-    SSLCOMMERZ_STORE_PASSWORD: "test-password",
-    SSLCOMMERZ_IS_SANDBOX: "true",
-    SSLCOMMERZ_CALLBACK_BASE_URL: "https://api.example.com",
-  },
+  env: { STRIPE_CHECKOUT_ENABLED: false },
 }));
 vi.mock("../user/user.service.js", () => ({ getProfile: vi.fn() }));
-vi.mock("../payment/payment.gateway.js", async (original) => ({
-  ...(await original<typeof import("../payment/payment.gateway.js")>()),
-  assertPaymentGatewayConfigured: vi.fn(),
-  initiatePayment: vi.fn(),
-}));
-
 import { Batch } from "../batch/batch.model.js";
 import * as userService from "../user/user.service.js";
 import { CheckoutAttempt } from "../payment/checkout-attempt.model.js";
-import { initiatePayment } from "../payment/payment.gateway.js";
-import { initOrderPayment } from "../payment/payment-init.service.js";
 import { Order } from "./order.model.js";
 import { createOrder } from "./order.service.js";
 import { createOrderSchema } from "./order.validation.js";
@@ -103,17 +89,13 @@ beforeEach(() => {
   vi.spyOn(CheckoutAttempt, "updateOne").mockResolvedValue({
     matchedCount: 1,
   } as never);
-  vi.mocked(initiatePayment).mockReset().mockResolvedValue({
-    sessionKey: "test-session",
-    gatewayUrl: "https://sandbox.sslcommerz.com/EasyCheckOut/test-session",
-  });
 });
 afterEach(() => vi.restoreAllMocks());
 
 describe("new order delivery postcode", () => {
   it("keeps order creation available when checkout is disabled", async () => {
-    const enabled = env.SSLCOMMERZ_CHECKOUT_ENABLED;
-    env.SSLCOMMERZ_CHECKOUT_ENABLED = false;
+    const enabled = env.STRIPE_CHECKOUT_ENABLED;
+    env.STRIPE_CHECKOUT_ENABLED = false;
     try {
       const { body } = createOrderSchema.parse({ body: requestBody });
       expect(await createOrder("buyer-id", body)).toMatchObject({
@@ -121,9 +103,9 @@ describe("new order delivery postcode", () => {
         paymentStatus: "unpaid",
         deliveryPostcode: "1200",
       });
-      expect(initiatePayment).not.toHaveBeenCalled();
+      expect(CheckoutAttempt.create).not.toHaveBeenCalled();
     } finally {
-      env.SSLCOMMERZ_CHECKOUT_ENABLED = enabled;
+      env.STRIPE_CHECKOUT_ENABLED = enabled;
     }
   });
   it.each(["1200", "0123", "0000", " 0123 "])(
@@ -239,43 +221,5 @@ describe("new order delivery postcode", () => {
     const valid = new Order({ deliveryPostcode: " 0123 " });
     await expect(valid.validate(["deliveryPostcode"])).resolves.toBeUndefined();
     expect(valid.deliveryPostcode).toBe("0123");
-  });
-});
-
-describe("stored postcode at checkout", () => {
-  it.each([undefined, "", "123", "12345", "12a4", 1234])(
-    "blocks legacy or invalid postcode %j with a specific message",
-    async (deliveryPostcode) => {
-      storedOrder.deliveryPostcode = deliveryPostcode;
-      await expect(
-        initOrderPayment("buyer@example.com", String(orderId)),
-      ).rejects.toMatchObject({
-        status: 400,
-        message:
-          "A stored delivery postcode containing exactly 4 digits is required for checkout",
-      });
-      expect(initiatePayment).not.toHaveBeenCalled();
-      expect(CheckoutAttempt.create).not.toHaveBeenCalled();
-    },
-  );
-
-  it("passes the stored leading-zero postcode to the gateway", async () => {
-    await initOrderPayment("buyer@example.com", String(orderId));
-    expect(initiatePayment).toHaveBeenCalledWith(
-      expect.objectContaining({
-        customer: expect.objectContaining({ postcode: "0123" }),
-      }),
-    );
-    expect(Order.create).not.toHaveBeenCalled();
-    expect(Batch.updateOne).not.toHaveBeenCalled();
-  });
-
-  it("defaults checkout to disabled when configuration is omitted", async () => {
-    const actual = await vi.importActual<
-      typeof import("../payment/payment.config.js")
-    >("../payment/payment.config.js");
-    expect(
-      actual.sslCommerzConfigSchema.parse({}).SSLCOMMERZ_CHECKOUT_ENABLED,
-    ).toBe(false);
   });
 });

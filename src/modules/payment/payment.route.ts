@@ -40,13 +40,7 @@ router.post(
   stripeCheckout,
 );
 
-router.post(
-  "/init",
-  requireAuth,
-  requireRole("user"),
-  validateRequest(paymentInitSchema),
-  initPayment,
-);
+router.post("/init", initPayment);
 
 router.get(
   "/my-payments",

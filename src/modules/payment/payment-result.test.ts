@@ -546,9 +546,7 @@ describe("persisted payment result outcomes", () => {
     const config = await vi.importActual<typeof import("./payment.config.js")>(
       "./payment.config.js",
     );
-    expect(
-      config.sslCommerzConfigSchema.parse({}).SSLCOMMERZ_CHECKOUT_ENABLED,
-    ).toBe(false);
+    expect(config.sslCommerzConfigSchema.safeParse({}).success).toBe(true);
     expect((await get()).status).toBe(200);
   });
 });

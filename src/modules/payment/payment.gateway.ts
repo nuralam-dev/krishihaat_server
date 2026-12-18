@@ -12,51 +12,6 @@ const moneySchema = z
   .max(500_000)
   .finite()
   .refine((value) => Math.abs(value * 100 - Math.round(value * 100)) < 1e-7);
-const payloadSchema = z.strictObject({
-  tranId: text.max(30),
-  amount: moneySchema,
-  productName: text.max(255),
-  itemCount: z.number().int().positive(),
-  customer: z.strictObject({
-    name: text.max(50),
-    email: z.email().max(50),
-    phone: text.max(20),
-    address: text.max(50),
-    city: text.max(50),
-    postcode: text.max(20),
-  }),
-});
-
-export type InitiatePaymentPayload = z.infer<typeof payloadSchema>;
-export { payloadSchema as initiatePaymentPayloadSchema };
-export interface InitiatePaymentResult {
-  sessionKey: string;
-  gatewayUrl: string;
-}
-
-export function isTrustedGatewayUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return (
-      url.protocol === "https:" &&
-      !url.username &&
-      !url.password &&
-      !url.port &&
-      !url.hash &&
-      ["sandbox.sslcommerz.com", "sandbox-gw.sslcommerz.com"].includes(
-        url.hostname,
-      )
-    );
-  } catch {
-    return false;
-  }
-}
-
-const initiationResponseSchema = z.object({
-  status: z.literal("SUCCESS"),
-  sessionkey: text,
-  GatewayPageURL: z.string().refine(isTrustedGatewayUrl),
-});
 const amountSchema = z
   .union([
     z.number(),
@@ -120,8 +75,7 @@ function credentials() {
   if (
     env.SSLCOMMERZ_IS_SANDBOX !== "true" ||
     !env.SSLCOMMERZ_STORE_ID ||
-    !env.SSLCOMMERZ_STORE_PASSWORD ||
-    !env.SSLCOMMERZ_CALLBACK_BASE_URL
+    !env.SSLCOMMERZ_STORE_PASSWORD
   ) {
     throw new PaymentGatewayError("NOT_CONFIGURED");
   }
@@ -129,10 +83,6 @@ function credentials() {
     store_id: env.SSLCOMMERZ_STORE_ID,
     store_passwd: env.SSLCOMMERZ_STORE_PASSWORD,
   };
-}
-
-export function assertPaymentGatewayConfigured(): void {
-  credentials();
 }
 
 async function requestJson(url: URL, options: RequestInit): Promise<unknown> {
@@ -171,61 +121,6 @@ async function requestJson(url: URL, options: RequestInit): Promise<unknown> {
   } finally {
     clearTimeout(timer);
   }
-}
-
-/** Server-only. BDT, Bangladesh delivery; callback routes are wired separately. */
-export async function initiatePayment(
-  payload: InitiatePaymentPayload,
-): Promise<InitiatePaymentResult> {
-  const auth = credentials();
-  const parsed = payloadSchema.safeParse(payload);
-  if (!parsed.success) throw new PaymentGatewayError("INVALID_INPUT");
-  const input = parsed.data;
-  const callback = (name: string) =>
-    `${env.SSLCOMMERZ_CALLBACK_BASE_URL.replace(/\/+$/, "")}/api/payments/${name}`;
-  const body = new URLSearchParams({
-    ...auth,
-    total_amount: input.amount.toFixed(2),
-    currency: "BDT",
-    tran_id: input.tranId,
-    success_url: callback("success"),
-    fail_url: callback("fail"),
-    cancel_url: callback("cancel"),
-    ipn_url: callback("ipn"),
-    cus_name: input.customer.name,
-    cus_email: input.customer.email,
-    cus_phone: input.customer.phone,
-    cus_add1: input.customer.address,
-    cus_city: input.customer.city,
-    cus_postcode: input.customer.postcode,
-    cus_country: "Bangladesh",
-    shipping_method: "YES",
-    ship_name: input.customer.name,
-    ship_add1: input.customer.address,
-    ship_city: input.customer.city,
-    ship_postcode: input.customer.postcode,
-    ship_country: "Bangladesh",
-    num_of_item: String(input.itemCount),
-    product_name: input.productName,
-    product_category: "Agriculture",
-    product_profile: "general",
-  });
-  const raw = await requestJson(
-    new URL("/gwprocess/v4/api.php", SANDBOX_ORIGIN),
-    {
-      method: "POST",
-      body,
-    },
-  );
-  if (z.object({ status: z.literal("FAILED") }).safeParse(raw).success) {
-    throw new PaymentGatewayError("PROVIDER_REJECTED");
-  }
-  const response = initiationResponseSchema.safeParse(raw);
-  if (!response.success) throw new PaymentGatewayError("INVALID_RESPONSE");
-  return {
-    sessionKey: response.data.sessionkey,
-    gatewayUrl: response.data.GatewayPageURL,
-  };
 }
 
 /** Does not settle an order. Callers must match transaction, amount and risk. */

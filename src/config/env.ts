@@ -48,6 +48,7 @@ const envSchema = z
       .enum(["development", "test", "production"])
       .default("development"),
     CLIENT_URL: z.url().default("http://localhost:3000"),
+    MONGODB_DB_NAME: z.string().trim().min(1).default("krishihaat"),
     MONGODB_URI: z
       .string()
       .min(1, "MONGODB_URI is required")

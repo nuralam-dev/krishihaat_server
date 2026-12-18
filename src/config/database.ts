@@ -21,11 +21,10 @@ type SharedClientOptions = ConstructorParameters<typeof SharedMongoClient>[1];
 
 const client = new SharedMongoClient(env.MONGODB_URI, {
   serverSelectionTimeoutMS: 10000,
-  // The connection string carries no database path, so the driver would fall
-  // back to its `test` default. Selecting the database here is what both sides
+  // Explicit selection also overrides any database path in the URI. Both sides
   // read back: `client.db()` below, and `connection.setClient()`, which reads
   // `client.options.dbName` and calls `client.db()` with it.
-  dbName: "krishihaat",
+  dbName: env.MONGODB_DB_NAME,
 } as SharedClientOptions);
 
 // BetterAuth's adapter types come from the top-level `mongodb` package; the

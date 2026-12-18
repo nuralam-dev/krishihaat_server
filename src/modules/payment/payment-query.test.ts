@@ -5,7 +5,6 @@ vi.mock("../../config/env.js", () => ({
     SSLCOMMERZ_STORE_ID: "test-store",
     SSLCOMMERZ_STORE_PASSWORD: "secret-password",
     SSLCOMMERZ_IS_SANDBOX: "true",
-    SSLCOMMERZ_CALLBACK_BASE_URL: "https://api.example.com",
   },
 }));
 import { queryTransaction } from "./payment.gateway.js";
