@@ -240,6 +240,7 @@ describe("GET /api/payments/result/:orderId ownership and contract", () => {
           totalAmount: 125.5,
           currency: "BDT",
           tranId: null,
+          provider: null,
           orderStatus: "pending",
           paymentStatus: "unpaid",
           outcome: "pending",
@@ -313,6 +314,7 @@ describe("GET /api/payments/result/:orderId ownership and contract", () => {
         "totalAmount",
         "currency",
         "tranId",
+        "provider",
         "orderStatus",
         "paymentStatus",
         "outcome",
@@ -322,6 +324,7 @@ describe("GET /api/payments/result/:orderId ownership and contract", () => {
     expect(vi.mocked(Payment.find).mock.calls[0][1]).toEqual({
       _id: 0,
       tranId: 1,
+      provider: 1,
       status: 1,
       currency: 1,
       settlementOutcome: 1,
@@ -547,5 +550,239 @@ describe("persisted payment result outcomes", () => {
       config.sslCommerzConfigSchema.parse({}).SSLCOMMERZ_CHECKOUT_ENABLED,
     ).toBe(false);
     expect((await get()).status).toBe(200);
+  });
+});
+
+describe("Stripe and legacy persisted result evidence", () => {
+  function stripeAttempt(patch: Row = {}) {
+    return checkout({
+      provider: "stripe",
+      tranId: "internal-attempt-uuid",
+      sessionId: "cs_private",
+      attemptId: "internal-attempt-uuid",
+      gatewayUrl: "https://checkout.stripe.com/c/pay/private",
+      stripeEventId: "evt_private",
+      ...patch,
+    });
+  }
+
+  it("returns the paid Stripe intent from the receipt instead of the attempt UUID", async () => {
+    Object.assign(order!, { status: "confirmed", paymentStatus: "paid" });
+    payments = [
+      payment({
+        provider: "stripe",
+        tranId: "pi_paid",
+        status: "VALID",
+        settlementOutcome: "settled",
+      }),
+    ];
+    attempt = stripeAttempt({
+      paymentIntentId: "pi_paid",
+      state: "settled",
+      settlementOutcome: "settled",
+    });
+    expect((await get()).body.data).toMatchObject({
+      outcome: "settled",
+      provider: "stripe",
+      tranId: "pi_paid",
+    });
+    expect(vi.mocked(CheckoutAttempt.findOne).mock.calls[0][1]).toEqual({
+      _id: 0,
+      tranId: 1,
+      provider: 1,
+      paymentIntentId: 1,
+      state: 1,
+      settlementOutcome: 1,
+      callbackOutcome: 1,
+      callbackReason: 1,
+    });
+  });
+
+  it("uses a settled Stripe attempt's persisted intent when the receipt is absent", async () => {
+    order!.paymentStatus = "paid";
+    attempt = stripeAttempt({
+      state: "settled",
+      settlementOutcome: "settled",
+      paymentIntentId: "pi_paid",
+    });
+    expect((await get()).body.data).toMatchObject({
+      outcome: "settled",
+      provider: "stripe",
+      tranId: "pi_paid",
+    });
+  });
+
+  it.each(["initiating", "ready", "uncertain", "review"])(
+    "keeps %s Stripe attempts pending without exposing their UUID or URL",
+    async (state) => {
+      attempt = stripeAttempt({ state });
+      const response = await get(String(orderId), "user", {
+        outcome: "settled",
+        session_id: "cs_forged",
+        paymentIntentId: "pi_forged",
+        provider: "sslcommerz",
+      });
+      expect(response.body.data).toMatchObject({
+        outcome: "pending",
+        provider: "stripe",
+        tranId: null,
+        paymentStatus: "unpaid",
+      });
+      expect(JSON.stringify(response)).not.toMatch(
+        /internal-attempt|cs_private|checkout.stripe.com|evt_private|sessionId|gatewayUrl|paymentIntentId/,
+      );
+    },
+  );
+
+  it.each([
+    ["cancelled", "cancelled"],
+    ["failed", "failed"],
+  ])(
+    "maps persisted Stripe %s sessions without a payment receipt",
+    async (state, outcome) => {
+      attempt = stripeAttempt({
+        state,
+        paymentIntentId: state === "failed" ? "pi_failed" : undefined,
+      });
+      expect((await get()).body.data).toMatchObject({
+        outcome,
+        provider: "stripe",
+        tranId: state === "failed" ? "pi_failed" : null,
+      });
+    },
+  );
+
+  it("returns Stripe refund obligations using the persisted intent", async () => {
+    order!.paymentStatus = "refund_pending";
+    attempt = stripeAttempt({
+      state: "refund_pending",
+      settlementOutcome: "refund_pending",
+      paymentIntentId: "pi_refund",
+    });
+    expect((await get()).body.data).toMatchObject({
+      outcome: "refund_pending",
+      provider: "stripe",
+      tranId: "pi_refund",
+    });
+    payments = [
+      payment({
+        provider: "stripe",
+        status: "VALID",
+        tranId: "pi_refund",
+        settlementOutcome: "refund_pending",
+      }),
+    ];
+    expect((await get()).body.data).toMatchObject({
+      outcome: "refund_pending",
+      provider: "stripe",
+      tranId: "pi_refund",
+    });
+  });
+
+  it("keeps explicit Stripe review holds visible even on an already paid order", async () => {
+    order!.paymentStatus = "paid";
+    payments = [
+      payment({
+        status: "VALID",
+        tranId: "legacy-paid",
+        settlementOutcome: "settled",
+      }),
+    ];
+    attempt = stripeAttempt({
+      state: "review",
+      settlementOutcome: "manual_review",
+      paymentIntentId: "pi_review",
+      settlementReason: "provider_conflict",
+    });
+    expect((await get()).body.data).toMatchObject({
+      outcome: "manual_review",
+      provider: "stripe",
+      tranId: "pi_review",
+    });
+  });
+
+  it("never turns an inconsistent Stripe settlement snapshot into paid", async () => {
+    payments = [
+      payment({
+        provider: "stripe",
+        status: "VALID",
+        tranId: "pi_paid",
+        settlementOutcome: "settled",
+      }),
+    ];
+    attempt = stripeAttempt({
+      state: "settled",
+      settlementOutcome: "settled",
+      paymentIntentId: "pi_paid",
+    });
+    expect((await get()).body.data).toMatchObject({
+      outcome: "pending",
+      provider: "stripe",
+      tranId: "pi_paid",
+      paymentStatus: "unpaid",
+    });
+  });
+
+  it.each([undefined, "sslcommerz"])(
+    "identifies legacy provider %s",
+    async (provider) => {
+      payments = [
+        payment({ provider, status: "VALID", settlementOutcome: "settled" }),
+      ];
+      order!.paymentStatus = "paid";
+      expect((await get()).body.data).toMatchObject({
+        outcome: "settled",
+        provider: "sslcommerz",
+        tranId: "payment-tran",
+      });
+      payments = [];
+      attempt = checkout({ provider, state: "ready" });
+      order!.paymentStatus = "unpaid";
+      expect((await get()).body.data).toMatchObject({
+        outcome: "pending",
+        provider: "sslcommerz",
+        tranId: "checkout-tran",
+      });
+    },
+  );
+
+  it("selects provider from the financial receipt rather than a newer failed attempt", async () => {
+    order!.paymentStatus = "paid";
+    payments = [
+      payment({
+        provider: "stripe",
+        status: "VALID",
+        tranId: "pi_paid",
+        settlementOutcome: "settled",
+      }),
+    ];
+    attempt = checkout({ provider: "sslcommerz", state: "failed" });
+    expect((await get()).body.data).toMatchObject({
+      outcome: "settled",
+      provider: "stripe",
+      tranId: "pi_paid",
+    });
+  });
+
+  it("does not expose foreign Stripe attempts or receipts", async () => {
+    attempt = stripeAttempt({
+      buyerEmail: "other@example.com",
+      settlementOutcome: "settled",
+      paymentIntentId: "pi_foreign",
+    });
+    payments = [
+      payment({
+        provider: "stripe",
+        buyerEmail: "other@example.com",
+        status: "VALID",
+        tranId: "pi_foreign",
+        settlementOutcome: "settled",
+      }),
+    ];
+    expect((await get()).body.data).toMatchObject({
+      outcome: "pending",
+      provider: null,
+      tranId: null,
+    });
   });
 });

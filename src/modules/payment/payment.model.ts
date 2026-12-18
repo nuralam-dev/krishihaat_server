@@ -25,14 +25,22 @@ const paymentSchema = new mongoose.Schema<IPayment>(
       type: String,
       required: [true, "Transaction id is required"],
       trim: true,
+      validate: {
+        validator: function (this: unknown, value: string) {
+          const { provider } = this as Partial<IPayment>;
+          return provider !== "stripe" || /^pi_[a-zA-Z0-9]+$/.test(value);
+        },
+        message: "Stripe transaction id must be a payment intent id",
+      },
     },
+    provider: { type: String, enum: ["sslcommerz", "stripe"] },
     valId: {
       type: String,
       trim: true,
       // The gateway only returns a validation id for successful payments.
       required: [
         function (this: IPayment) {
-          return this.status === "VALID";
+          return this.status === "VALID" && this.provider !== "stripe";
         },
         "Validation id is required for VALID payments",
       ],

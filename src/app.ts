@@ -13,6 +13,7 @@ import cropRouter from "./modules/crop/crop.route.js";
 import dashboardRouter from "./modules/dashboard/dashboard.route.js";
 import orderRouter from "./modules/order/order.route.js";
 import paymentRouter from "./modules/payment/payment.route.js";
+import { stripeWebhook } from "./modules/payment/stripe-webhook.controller.js";
 import { isPaymentCallbackUrl } from "./modules/payment/payment-callback.http.js";
 import uploadRouter from "./modules/upload/upload.route.js";
 import userRouter, { adminUserRouter } from "./modules/user/user.route.js";
@@ -28,6 +29,13 @@ app.use(
     credentials: true,
   }),
 );
+// Stripe verifies the exact signed bytes, before any JSON parser or buyer auth.
+app.post(
+  "/api/payments/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  stripeWebhook,
+);
+
 app.use(
   pinoHttp({
     autoLogging: { ignore: (req) => isPaymentCallbackUrl(req.url) },

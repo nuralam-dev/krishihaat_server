@@ -9,6 +9,7 @@ export const settlementOutcomes = [
 ] as const;
 export type SettlementOutcome = (typeof settlementOutcomes)[number];
 export const settlementReasons = [
+  "provider_conflict",
   "fulfilled",
   "risk_review",
   "transaction_mismatch",
@@ -32,6 +33,11 @@ export interface ICheckoutAttempt {
   // One current checkout coordinator per order. Built-in _id uniqueness is
   // the concurrency lock; correctness does not depend on auto-created indexes.
   _id: mongoose.Types.ObjectId;
+  provider?: "sslcommerz" | "stripe";
+  attemptId?: string;
+  sessionId?: string;
+  paymentIntentId?: string;
+  stripeEventId?: string;
   buyerEmail: string;
   tranId: string;
   amount: number;
@@ -83,6 +89,11 @@ export interface ICheckoutAttempt {
 const checkoutAttemptSchema = new mongoose.Schema<ICheckoutAttempt>(
   {
     _id: { type: mongoose.Schema.Types.ObjectId, required: true, ref: "Order" },
+    provider: { type: String, enum: ["sslcommerz", "stripe"] },
+    attemptId: String,
+    sessionId: String,
+    paymentIntentId: String,
+    stripeEventId: String,
     buyerEmail: { type: String, required: true },
     tranId: { type: String, required: true },
     amount: { type: Number, required: true, min: 10, max: 500_000 },

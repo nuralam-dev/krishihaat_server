@@ -1,0 +1,432 @@
+import type { Request, RequestHandler, Response } from "express";
+import mongoose from "mongoose";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const flags = vi.hoisted(() => ({
+  STRIPE_CHECKOUT_ENABLED: true,
+  CLIENT_URL: "http://localhost:3000/base",
+  SSLCOMMERZ_CHECKOUT_ENABLED: true as boolean | string | undefined,
+  SSLCOMMERZ_STORE_ID: "test-store",
+  SSLCOMMERZ_STORE_PASSWORD: "test-password",
+  SSLCOMMERZ_IS_SANDBOX: "true",
+  SSLCOMMERZ_CALLBACK_BASE_URL: "https://api.example.com",
+}));
+const createSession = vi.hoisted(() => vi.fn());
+vi.mock("./stripe.config.js", () => ({
+  getStripeClient: () => ({
+    checkout: { sessions: { create: createSession } },
+  }),
+}));
+vi.mock("../../config/env.js", () => ({ env: flags }));
+vi.mock("./payment.gateway.js", async (original) => ({
+  ...(await original<typeof import("./payment.gateway.js")>()),
+  initiatePayment: vi.fn(),
+  assertPaymentGatewayConfigured: vi.fn(),
+}));
+vi.mock("../../middlewares/requireAuth.js", () => ({
+  requireAuth: ((req, res, next) => {
+    const role = req.headers.authorization;
+    if (!role) {
+      res.status(401).json({ success: false });
+      return;
+    }
+    req.user = {
+      id: "buyer-id",
+      email: role === "missing-email" ? "" : "buyer@example.com",
+      role: role === "admin" || role === "operator" ? role : "user",
+      isVerified: true,
+    };
+    next();
+  }) satisfies RequestHandler,
+}));
+
+import { Batch } from "../batch/batch.model.js";
+import { Order } from "../order/order.model.js";
+import { Payment } from "./payment.model.js";
+import { CheckoutAttempt } from "./checkout-attempt.model.js";
+import type { ICheckoutAttempt } from "./checkout-attempt.model.js";
+import {
+  initiatePayment,
+  assertPaymentGatewayConfigured,
+} from "./payment.gateway.js";
+import { initOrderPayment } from "./payment-init.service.js";
+import paymentRouter from "./payment.route.js";
+import { initStripeCheckout } from "./stripe-checkout.service.js";
+
+const orderId = "507f1f77bcf86cd799439011";
+const buyerEmail = "buyer@example.com";
+const gatewayUrl = "https://sandbox.sslcommerz.com/EasyCheckOut/session-1";
+const records = new Map<string, ICheckoutAttempt>();
+let order: Record<string, unknown> | null;
+let batch: Record<string, unknown> | null;
+
+// Invoke the Express router without HTTP sockets or external infrastructure.
+async function post(body: unknown = { orderId }, role?: string) {
+  return new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+    let responseStatus = 200;
+    const req = {
+      method: "POST",
+      url: "/stripe/checkout",
+      headers: { authorization: role },
+      body,
+      params: {},
+      query: {},
+    } as Request;
+    const res = {
+      locals: {},
+      status(status: number) {
+        responseStatus = status;
+        return this;
+      },
+      json(value: unknown) {
+        resolve({ status: responseStatus, body: value });
+        return this;
+      },
+    } as unknown as Response;
+    paymentRouter(req, res, (error?: unknown) => {
+      if (error instanceof Error && "status" in error) {
+        resolve({
+          status: Number(error.status),
+          body: { success: false, message: error.message },
+        });
+      } else reject(error ?? new Error("Route did not handle request"));
+    });
+  });
+}
+
+beforeEach(() => {
+  createSession.mockReset().mockResolvedValue(session());
+  flags.STRIPE_CHECKOUT_ENABLED = true;
+  Object.assign(flags, {
+    SSLCOMMERZ_CHECKOUT_ENABLED: true,
+    SSLCOMMERZ_STORE_ID: "test-store",
+    SSLCOMMERZ_STORE_PASSWORD: "test-password",
+    SSLCOMMERZ_IS_SANDBOX: "true",
+    SSLCOMMERZ_CALLBACK_BASE_URL: "https://api.example.com",
+  });
+  records.clear();
+  order = {
+    _id: new mongoose.Types.ObjectId(orderId),
+    batchId: new mongoose.Types.ObjectId(),
+    buyerEmail,
+    buyerName: "Stored Buyer",
+    buyerPhone: "01712345678",
+    deliveryAddress: "House 1",
+    deliveryDistrict: "Dhaka",
+    deliveryPostcode: "1200",
+    quantityKg: 5,
+    totalAmount: 125.5,
+    pricePerKg: 999,
+    batchTitle: "Stored Mango",
+    status: "pending",
+    paymentStatus: "unpaid",
+  };
+  batch = {
+    status: "open",
+    harvestDate: new Date(Date.now() + 86_400_000),
+    availableKg: 10,
+  };
+  vi.mocked(initiatePayment).mockResolvedValue({
+    sessionKey: "session-1",
+    gatewayUrl,
+  });
+  vi.mocked(assertPaymentGatewayConfigured).mockReset();
+  vi.spyOn(Order, "findOne").mockImplementation(((filter: {
+    buyerEmail: string;
+  }) => ({
+    lean: async () => (filter.buyerEmail === order?.buyerEmail ? order : null),
+  })) as never);
+  vi.spyOn(Batch, "findById").mockImplementation((() => ({
+    lean: async () => batch,
+  })) as never);
+  vi.spyOn(CheckoutAttempt, "findOneAndUpdate").mockImplementation((async (
+    filter: { _id: mongoose.Types.ObjectId; state: string; buyerEmail: string },
+    update: { $set: Partial<ICheckoutAttempt> },
+  ) => {
+    const existing = records.get(String(filter._id));
+    if (
+      existing?.state !== filter.state ||
+      existing.buyerEmail !== filter.buyerEmail
+    )
+      return null;
+    const next = { ...existing, ...update.$set };
+
+    delete next.sessionId;
+    delete next.sessionKey;
+    delete next.gatewayUrl;
+    delete next.reusableUntil;
+    records.set(String(filter._id), next);
+    return next;
+  }) as never);
+  vi.spyOn(CheckoutAttempt, "create").mockImplementation((async (
+    value: ICheckoutAttempt,
+  ) => {
+    const key = String(value._id);
+    if (records.has(key))
+      throw Object.assign(new Error("duplicate"), { code: 11000 });
+    records.set(key, { ...value });
+    return value;
+  }) as never);
+  vi.spyOn(CheckoutAttempt, "findById").mockImplementation(((
+    id: mongoose.Types.ObjectId,
+  ) => ({
+    select() {
+      return this;
+    },
+    lean: async () => records.get(String(id)) ?? null,
+  })) as never);
+  vi.spyOn(CheckoutAttempt, "updateOne").mockImplementation((async (
+    filter: { _id: mongoose.Types.ObjectId; tranId: string; state: string },
+    update: { $set: Partial<ICheckoutAttempt> },
+  ) => {
+    const existing = records.get(String(filter._id));
+    if (
+      !existing ||
+      existing.tranId !== filter.tranId ||
+      existing.state !== filter.state
+    ) {
+      return { matchedCount: 0 };
+    }
+    Object.assign(existing, update.$set);
+    return { matchedCount: 1 };
+  }) as never);
+  // These are forbidden initiation side effects, including terminal history.
+  for (const model of [Order, Batch, Payment]) {
+    vi.spyOn(model, "updateOne").mockImplementation(() => {
+      throw new Error("Forbidden mutation");
+    });
+    vi.spyOn(model, "create").mockImplementation(() => {
+      throw new Error("Forbidden mutation");
+    });
+  }
+});
+
+afterEach(() => {
+  for (const model of [Order, Batch, Payment]) {
+    expect(model.updateOne).not.toHaveBeenCalled();
+    expect(model.create).not.toHaveBeenCalled();
+  }
+  vi.restoreAllMocks();
+  vi.mocked(initiatePayment).mockReset();
+});
+
+function session(patch = {}) {
+  return {
+    id: "cs_test_1",
+    url: "https://checkout.stripe.com/c/pay/cs_test_1",
+    status: "open",
+    livemode: false,
+    currency: "bdt",
+    amount_total: 12550,
+    expires_at: Math.floor(Date.now() / 1000) + 1800,
+    ...patch,
+  };
+}
+
+describe("Stripe checkout", () => {
+  it("requires authentication and user role", async () => {
+    expect((await post()).status).toBe(401);
+    for (const role of ["operator", "admin"])
+      expect((await post({ orderId }, role)).status).toBe(403);
+    expect((await post({ orderId }, "missing-email")).status).toBe(401);
+    expect(Order.findOne).not.toHaveBeenCalled();
+  });
+  it.each([{}, { orderId: "invalid" }, { orderId, amount: 5 }])(
+    "strictly validates %j",
+    async (body) => {
+      expect((await post(body, "user")).status).toBe(400);
+      expect(Order.findOne).not.toHaveBeenCalled();
+    },
+  );
+  it("is disabled before DB reads", async () => {
+    flags.STRIPE_CHECKOUT_ENABLED = false;
+    expect((await post({ orderId }, "user")).status).toBe(503);
+    expect(Order.findOne).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+  });
+  it("hides absent and foreign orders", async () => {
+    await expect(
+      initStripeCheckout("foreign@example.com", orderId),
+    ).rejects.toMatchObject({ status: 404 });
+    order = null;
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 404 },
+    );
+    expect(createSession).not.toHaveBeenCalled();
+  });
+  it("returns 201 and uses stored amount, metadata and stable idempotency", async () => {
+    expect(await post({ orderId }, "user")).toEqual({
+      status: 201,
+      body: {
+        success: true,
+        data: { orderId, sessionId: "cs_test_1", checkoutUrl: session().url },
+      },
+    });
+    const attempt = records.get(orderId)!;
+    expect(createSession).toHaveBeenCalledWith(
+      {
+        mode: "payment",
+        allowed_payment_method_types: ["card"],
+        adaptive_pricing: { enabled: false },
+        line_items: [
+          {
+            price_data: {
+              currency: "bdt",
+              unit_amount: 12550,
+              product_data: { name: "Stored Mango" },
+            },
+            quantity: 1,
+          },
+        ],
+        metadata: { orderId, attemptId: attempt.attemptId },
+        payment_intent_data: {
+          metadata: { orderId, attemptId: attempt.attemptId },
+        },
+        success_url: `http://localhost:3000/payment/success?orderId=${orderId}`,
+        cancel_url: `http://localhost:3000/payment/cancel?orderId=${orderId}`,
+      },
+      { idempotencyKey: `stripe-checkout:${orderId}:${attempt.attemptId}` },
+    );
+    expect(attempt).toMatchObject({
+      provider: "stripe",
+      state: "ready",
+      amount: 125.5,
+      sessionId: "cs_test_1",
+    });
+  });
+  it.each([NaN, Infinity, 0, 125.555, 500000.01])(
+    "rejects invalid amount %s",
+    async (amount) => {
+      order!.totalAmount = amount;
+      await expect(
+        initStripeCheckout(buyerEmail, orderId),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(createSession).not.toHaveBeenCalled();
+    },
+  );
+  it.each([{ status: "confirmed" }, { paymentStatus: "paid" }])(
+    "rejects ineligible order %j",
+    async (patch) => {
+      Object.assign(order!, patch);
+      await expect(
+        initStripeCheckout(buyerEmail, orderId),
+      ).rejects.toMatchObject({ status: 409 });
+    },
+  );
+  it.each([
+    { availableKg: 1 },
+    { status: "cancelled" },
+    { harvestDate: new Date(0) },
+    { harvestDate: new Date("invalid") },
+  ])("rejects unavailable batch %j", async (patch) => {
+    Object.assign(batch!, patch);
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    expect(createSession).not.toHaveBeenCalled();
+  });
+  it("reuses a ready session", async () => {
+    const first = await initStripeCheckout(buyerEmail, orderId);
+    expect(await initStripeCheckout(buyerEmail, orderId)).toEqual(first);
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+  it("serializes simultaneous requests and blocks SSLCommerz", async () => {
+    let finish!: (value: ReturnType<typeof session>) => void;
+    let started!: () => void;
+    const called = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    createSession.mockImplementationOnce(() => {
+      started();
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    const first = initStripeCheckout(buyerEmail, orderId);
+    await called;
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    await expect(initOrderPayment(buyerEmail, orderId)).rejects.toMatchObject({
+      status: 409,
+    });
+    finish(session());
+    await first;
+    await expect(initOrderPayment(buyerEmail, orderId)).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(initiatePayment).not.toHaveBeenCalled();
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+  it("can replace a definitively rejected SSLCommerz attempt", async () => {
+    await initOrderPayment(buyerEmail, orderId);
+    records.get(orderId)!.state = "rejected";
+    await initStripeCheckout(buyerEmail, orderId);
+    expect(records.get(orderId)).toMatchObject({
+      provider: "stripe",
+      state: "ready",
+    });
+    const update = vi.mocked(CheckoutAttempt.findOneAndUpdate).mock
+      .lastCall![1]!;
+    const setKeys = Object.keys(update.$set ?? {});
+    expect(
+      Object.keys(update.$unset ?? {}).some((key) => setKeys.includes(key)),
+    ).toBe(false);
+  });
+  it("blocks unresolved legacy SSLCommerz attempts", async () => {
+    await initOrderPayment(buyerEmail, orderId);
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    expect(createSession).not.toHaveBeenCalled();
+  });
+  it("sanitizes gateway failure and prevents a second request", async () => {
+    createSession.mockRejectedValueOnce(new Error("sk_test_secret"));
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      {
+        status: 502,
+        message: "Stripe checkout request failed",
+      },
+    );
+    expect(records.get(orderId)?.state).toBe("uncertain");
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    { url: "https://evil.com/c/pay/x" },
+    { url: "http://checkout.stripe.com/c/pay/x" },
+    { url: "https://checkout.stripe.com.evil.com/c/pay/x" },
+    { livemode: true },
+    { status: "complete" },
+    { currency: "usd" },
+    { amount_total: 1 },
+  ])("rejects unsafe gateway response %j", async (patch) => {
+    createSession.mockResolvedValueOnce(session(patch));
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 502 },
+    );
+    expect(records.get(orderId)?.state).toBe("uncertain");
+  });
+  it("blocks expired ready sessions", async () => {
+    await initStripeCheckout(buyerEmail, orderId);
+    records.get(orderId)!.reusableUntil = new Date(0);
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+  it("retains the claim if session persistence fails", async () => {
+    vi.mocked(CheckoutAttempt.updateOne).mockRejectedValueOnce(
+      new Error("DB unavailable"),
+    );
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 503 },
+    );
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 409 },
+    );
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+});

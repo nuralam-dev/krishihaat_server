@@ -23,6 +23,7 @@ function httpError(status: number, message: string): Error {
 
 function reusable(attempt: ICheckoutAttempt, email: string, amount: number) {
   return (
+    attempt.provider !== "stripe" &&
     attempt.state === "ready" &&
     attempt.buyerEmail === email &&
     attempt.amount === amount &&
@@ -121,6 +122,7 @@ export async function initOrderPayment(
   const attempt: ICheckoutAttempt = {
     _id: new mongoose.Types.ObjectId(orderId),
     buyerEmail,
+    provider: "sslcommerz",
     tranId: payload.data.tranId,
     amount: amount.data,
     currency: "BDT",
@@ -143,6 +145,10 @@ export async function initOrderPayment(
       {
         $set: attemptFields,
         $unset: {
+          attemptId: 1,
+          sessionId: 1,
+          paymentIntentId: 1,
+          stripeEventId: 1,
           sessionKey: 1,
           gatewayUrl: 1,
           reusableUntil: 1,

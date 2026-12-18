@@ -8,7 +8,8 @@ export interface IPayment {
   orderId: Types.ObjectId;
   batchId: Types.ObjectId;
   tranId: string;
-  valId: string;
+  provider?: "sslcommerz" | "stripe";
+  valId?: string;
   amount: number;
   currency: string;
   status: PaymentAttemptStatus;

@@ -165,6 +165,8 @@ async function settleVerifiedPayment(
   valId = valId.trim();
   const stored = await CheckoutAttempt.findOne({ tranId }).lean();
   if (!stored) throw httpError(404, "Checkout attempt not found");
+  if (stored.provider === "stripe")
+    throw httpError(409, "Checkout provider conflict");
 
   let raw: unknown;
   try {

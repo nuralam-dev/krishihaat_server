@@ -26,6 +26,7 @@ export interface PaymentResultData {
   totalAmount: number;
   currency: "BDT";
   tranId: string | null;
+  provider: "stripe" | "sslcommerz" | null;
   orderStatus: OrderStatus;
   paymentStatus: PaymentStatus;
   outcome: PaymentResultOutcome;
@@ -34,22 +35,44 @@ export interface PaymentResultData {
 
 type PaymentSummary = Pick<
   IPayment,
-  "tranId" | "status" | "settlementOutcome" | "currency"
+  "tranId" | "status" | "settlementOutcome" | "currency" | "provider"
 >;
 type AttemptSummary = Pick<
   ICheckoutAttempt,
   | "tranId"
+  | "provider"
+  | "paymentIntentId"
   | "state"
   | "settlementOutcome"
   | "callbackOutcome"
   | "callbackReason"
 >;
 
+// Legacy records predate the provider field. Stripe attempt tranId is an
+// internal attempt UUID; only paymentIntentId is a public payment transaction.
+function evidence(
+  source?: PaymentSummary | AttemptSummary | null,
+): Pick<PaymentResultData, "tranId" | "provider"> {
+  if (!source) return { tranId: null, provider: null };
+  const provider = source.provider ?? "sslcommerz";
+  return {
+    provider,
+    tranId:
+      provider === "stripe" && "state" in source
+        ? (source.paymentIntentId ?? null)
+        : source.tranId,
+  };
+}
+
 function deriveResult(
   order: Pick<IOrder, "status" | "paymentStatus">,
   payments: PaymentSummary[],
   attempt: AttemptSummary | null,
-): { outcome: PaymentResultOutcome; tranId: string | null } {
+): Pick<PaymentResultData, "outcome" | "tranId" | "provider"> {
+  const from = (
+    outcome: PaymentResultOutcome,
+    source?: PaymentSummary | AttemptSummary | null,
+  ) => ({ outcome, ...evidence(source) });
   const valid = payments.filter(
     (payment) => payment.status === "VALID" && payment.currency === "BDT",
   );
@@ -64,35 +87,28 @@ function deriveResult(
     refund ||
     attempt?.settlementOutcome === "refund_pending"
   ) {
-    return {
-      outcome: "refund_pending",
-      tranId:
-        refund?.tranId ??
-        (attempt?.settlementOutcome === "refund_pending"
-          ? attempt.tranId
-          : paid?.tranId) ??
-        null,
-    };
+    return from(
+      "refund_pending",
+      refund ??
+        (attempt?.settlementOutcome === "refund_pending" ? attempt : paid),
+    );
   }
-  // Persisted financial state wins over old failed/cancelled checkout attempts.
-  if (order.paymentStatus === "paid") {
-    return {
-      outcome: "settled",
-      tranId:
-        paid?.tranId ??
-        (attempt?.settlementOutcome === "settled" ? attempt.tranId : null),
-    };
-  }
+  // Explicit financial holds can represent a second payment on an already paid
+  // order. Keep those visible while ignoring old failed checkout attempts.
+  if (
+    attempt?.settlementOutcome === "manual_review" ||
+    attempt?.callbackReason === "payment_conflict" ||
+    attempt?.callbackReason === "order_missing"
+  )
+    return from("manual_review", attempt);
+  if (order.paymentStatus === "paid")
+    return from(
+      "settled",
+      paid ?? (attempt?.settlementOutcome === "settled" ? attempt : null),
+    );
+
   if (attempt) {
-    if (
-      attempt.settlementOutcome === "manual_review" ||
-      attempt.callbackReason === "payment_conflict" ||
-      attempt.callbackReason === "order_missing"
-    ) {
-      return { outcome: "manual_review", tranId: attempt.tranId };
-    }
-    // "review" is also used for transient provider uncertainty and forged
-    // callbacks. Only explicit, durable holds above become manual_review.
+    // A ready session or return URL never proves that money was settled.
     if (
       ["initiating", "ready", "uncertain", "rejected", "review"].includes(
         attempt.state,
@@ -100,48 +116,41 @@ function deriveResult(
       attempt.settlementOutcome === "verification_failed" ||
       attempt.settlementOutcome === "verification_mismatch" ||
       attempt.callbackOutcome === "pending"
-    ) {
-      return { outcome: "pending", tranId: attempt.tranId };
-    }
+    )
+      return from("pending", attempt);
     const current = payments.find(
-      (payment) => payment.tranId === attempt.tranId,
+      (payment) =>
+        payment.tranId === evidence(attempt).tranId &&
+        (payment.provider ?? "sslcommerz") ===
+          (attempt.provider ?? "sslcommerz"),
     );
-    if (
-      current?.status === "VALID" &&
-      current.settlementOutcome !== "settled"
-    ) {
-      return { outcome: "manual_review", tranId: attempt.tranId };
-    }
+    if (current?.status === "VALID" && current.settlementOutcome !== "settled")
+      return from("manual_review", attempt);
     if (
       attempt.state === "cancelled" ||
       attempt.callbackOutcome === "cancelled"
     )
-      return { outcome: "cancelled", tranId: attempt.tranId };
+      return from("cancelled", attempt);
     if (attempt.state === "failed" || attempt.callbackOutcome === "failed")
-      return { outcome: "failed", tranId: attempt.tranId };
-    // A settlement receipt read after a stale unpaid order snapshot must not
-    // claim success. A subsequent read will observe the committed paid order.
-    return { outcome: "pending", tranId: attempt.tranId };
+      return from("failed", attempt);
+    // Avoid claiming success from a receipt read after a stale unpaid order.
+    return from("pending", attempt);
   }
   if (paid)
-    return {
-      outcome:
-        paid.settlementOutcome === "settled" ? "pending" : "manual_review",
-      tranId: paid.tranId,
-    };
+    return from(
+      paid.settlementOutcome === "settled" ? "pending" : "manual_review",
+      paid,
+    );
   if (payments[0]?.status === "CANCELLED")
-    return { outcome: "cancelled", tranId: payments[0].tranId };
-  if (payments[0]?.status === "FAILED")
-    return { outcome: "failed", tranId: payments[0].tranId };
-  return {
-    outcome:
-      order.status === "cancelled"
-        ? "cancelled"
-        : order.status === "failed"
-          ? "failed"
-          : "pending",
-    tranId: null,
-  };
+    return from("cancelled", payments[0]);
+  if (payments[0]?.status === "FAILED") return from("failed", payments[0]);
+  return from(
+    order.status === "cancelled"
+      ? "cancelled"
+      : order.status === "failed"
+        ? "failed"
+        : "pending",
+  );
 }
 
 export async function getPaymentResult(
@@ -176,6 +185,7 @@ export async function getPaymentResult(
       {
         _id: 0,
         tranId: 1,
+        provider: 1,
         status: 1,
         currency: 1,
         settlementOutcome: 1,
@@ -188,6 +198,8 @@ export async function getPaymentResult(
       {
         _id: 0,
         tranId: 1,
+        provider: 1,
+        paymentIntentId: 1,
         state: 1,
         settlementOutcome: 1,
         callbackOutcome: 1,
@@ -206,6 +218,7 @@ export async function getPaymentResult(
     totalAmount: order.totalAmount,
     currency: "BDT",
     tranId: derived.tranId,
+    provider: derived.provider,
     orderStatus: order.status,
     paymentStatus: order.paymentStatus,
     outcome: derived.outcome,

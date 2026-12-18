@@ -242,6 +242,10 @@ export async function processPaymentCallback(
     throw Object.assign(new Error("Checkout attempt not found"), {
       status: 404,
     });
+  if (attempt.provider === "stripe")
+    throw Object.assign(new Error("Checkout provider conflict"), {
+      status: 409,
+    });
   const final = completed(attempt);
   if (final) return final;
   if (

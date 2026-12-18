@@ -3,7 +3,11 @@ import { Router } from "express";
 import { requireAuth } from "../../middlewares/requireAuth.js";
 import { requireRole } from "../../middlewares/requireRole.js";
 import { validateRequest } from "../../middlewares/validateRequest.js";
-import { myPayments, operatorPayments, paymentResult } from "./payment.controller.js";
+import {
+  myPayments,
+  operatorPayments,
+  paymentResult,
+} from "./payment.controller.js";
 import {
   myPaymentsSchema,
   operatorPaymentsSchema,
@@ -12,6 +16,8 @@ import {
 import { initPayment } from "./payment-init.controller.js";
 import { paymentInitSchema } from "./payment-init.validation.js";
 import paymentCallbackRouter from "./payment-callback.route.js";
+
+import { stripeCheckout } from "./stripe-checkout.controller.js";
 
 const router = Router();
 
@@ -24,6 +30,14 @@ router.get(
   requireRole("user"),
   validateRequest(paymentResultSchema),
   paymentResult,
+);
+
+router.post(
+  "/stripe/checkout",
+  requireAuth,
+  requireRole("user"),
+  validateRequest(paymentInitSchema),
+  stripeCheckout,
 );
 
 router.post(
