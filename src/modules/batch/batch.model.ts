@@ -12,7 +12,8 @@ const categories: CropCategory[] = [
   "Spice",
 ];
 
-const statuses: BatchStatus[] = [
+// Exported for query validation in sibling modules (admin status filters).
+export const statuses: BatchStatus[] = [
   "open",
   "dispatched",
   "delivered",

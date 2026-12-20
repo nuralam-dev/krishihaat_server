@@ -7,6 +7,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
+import adminRouter from "./modules/admin/admin.route.js";
 import aiRouter from "./modules/ai/ai.route.js";
 import batchRouter from "./modules/batch/batch.route.js";
 import cropRouter from "./modules/crop/crop.route.js";
@@ -66,6 +67,10 @@ app.get("/health", (_req, res) => {
 app.use("/api/crops", cropRouter);
 app.use("/api/users", userRouter);
 app.use("/api/admin/users", adminUserRouter);
+// Mounted after /api/admin/users so user management keeps its exact paths;
+// this router serves /api/admin/{stats,batches,payments} and falls through
+// for anything else.
+app.use("/api/admin", adminRouter);
 app.use("/api/batches", batchRouter);
 app.use("/api/orders", orderRouter);
 app.use("/api/payments", paymentRouter);

@@ -15,6 +15,7 @@
     "format": "prettier --write .",
     "test": "vitest run --passWithNoTests --exclude \"**/dist/**\"",
     "seed:admin": "tsx src/scripts/seedAdmin.ts",
+    "seed:stripe-test": "tsx src/scripts/seedStripeTest.ts",
     "seed:demo": "tsx src/scripts/seedDemo.ts",
     "cleanup:demo": "tsx src/scripts/cleanupDemo.ts",
     "seed:images": "tsx src/scripts/updateDemoImages.ts"
