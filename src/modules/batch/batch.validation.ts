@@ -118,3 +118,8 @@ export const batchDetailSchema = idParamsSchema.extend({
 });
 export type ListBatchesQuery = z.infer<typeof listBatchesSchema>["query"];
 export type MyBatchesQuery = z.infer<typeof myBatchesSchema>["query"];
+
+export const batchOrdersSchema = idParamsSchema.extend({
+  query: myBatchesSchema.shape.query.extend({ limit: myBatchesSchema.shape.query.shape.limit.default(10) }),
+});
+export type BatchOrdersQuery = z.infer<typeof batchOrdersSchema>["query"];

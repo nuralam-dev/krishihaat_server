@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
+import type Stripe from "stripe";
 
 import { env } from "../../config/env.js";
 import { Batch } from "../batch/batch.model.js";
@@ -7,23 +8,36 @@ import { Order } from "../order/order.model.js";
 import {
   CheckoutAttempt,
   type ICheckoutAttempt,
+  type SettlementReason,
 } from "./checkout-attempt.model.js";
 import { getStripeClient } from "./stripe.config.js";
+import { processStripeEvent } from "./stripe-settlement.service.js";
 
 function httpError(status: number, message: string): Error {
   return Object.assign(new Error(message), { status });
 }
 
+// Hostnames Stripe uses for hosted Checkout payment links. The session id
+// always follows the prefix, so a bare prefix without one never matches.
+const TRUSTED_CHECKOUT_PATHS = ["/c/pay/", "/g/pay/"];
+
 export function isTrustedStripeCheckoutUrl(value: string): boolean {
   try {
+    // The original string is never rewritten: callers keep the URL exactly as
+    // the provider sent it, query and fragment included.
     const url = new URL(value);
-    return (
-      url.protocol === "https:" &&
-      url.hostname === "checkout.stripe.com" &&
-      !url.username &&
-      !url.password &&
-      !url.port &&
-      url.pathname.startsWith("/c/pay/")
+    if (
+      url.protocol !== "https:" ||
+      url.hostname !== "checkout.stripe.com" ||
+      url.username ||
+      url.password ||
+      url.port
+    ) {
+      return false;
+    }
+    return TRUSTED_CHECKOUT_PATHS.some(
+      (prefix) =>
+        url.pathname.startsWith(prefix) && url.pathname.length > prefix.length,
     );
   } catch {
     return false;
@@ -176,6 +190,17 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     provider: "stripe",
     state: "initiating",
   };
+  // Best effort: an uncertain attempt is visible to recovery and can never be
+  // claimed again blindly, so a failed mark must not mask the original error.
+  async function markUncertain(): Promise<void> {
+    try {
+      await CheckoutAttempt.updateOne(claimFilter, {
+        $set: { state: "uncertain", updatedAt: new Date() },
+      });
+    } catch {
+      // Reconciliation reports the stuck attempt instead.
+    }
+  }
   let session;
   try {
     session = await stripe.checkout.sessions.create(
@@ -200,34 +225,19 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
       },
       { idempotencyKey: `stripe-checkout:${orderId}:${attemptId}` },
     );
-    if (
-      !session.id ||
-      session.status !== "open" ||
-      session.livemode ||
-      session.currency !== "bdt" ||
-      session.amount_total !== minorAmount ||
-      !session.url ||
-      !isTrustedStripeCheckoutUrl(session.url) ||
-      !Number.isFinite(session.expires_at) ||
-      session.expires_at * 1000 <= Date.now()
-    )
-      throw new Error("Invalid Stripe session");
   } catch {
-    try {
-      await CheckoutAttempt.updateOne(claimFilter, {
-        $set: { state: "uncertain", updatedAt: new Date() },
-      });
-    } catch {
-      throw httpError(503, "Checkout requires reconciliation");
-    }
+    await markUncertain();
     throw httpError(502, "Stripe checkout request failed");
   }
+
+  // The session now exists at Stripe. Record its identity before validating
+  // anything else, so the webhook and recovery can always find this attempt
+  // even when the returned URL or metadata is rejected below.
   try {
-    const result = await CheckoutAttempt.updateOne(
+    const persisted = await CheckoutAttempt.updateOne(
       claimFilter,
       {
         $set: {
-          state: "ready",
           sessionId: session.id,
           ...(session.payment_intent
             ? {
@@ -237,6 +247,37 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
                     : session.payment_intent.id,
               }
             : {}),
+          updatedAt: new Date(),
+        },
+      },
+      { runValidators: true },
+    );
+    if (persisted.matchedCount !== 1) throw new Error("Lost checkout claim");
+  } catch {
+    await markUncertain();
+    throw httpError(503, "Unable to persist checkout session; reconciliation required");
+  }
+
+  if (
+    !session.id ||
+    session.status !== "open" ||
+    session.livemode ||
+    session.currency !== "bdt" ||
+    session.amount_total !== minorAmount ||
+    !session.url ||
+    !isTrustedStripeCheckoutUrl(session.url) ||
+    !Number.isFinite(session.expires_at) ||
+    session.expires_at * 1000 <= Date.now()
+  ) {
+    await markUncertain();
+    throw httpError(502, "Stripe checkout request failed");
+  }
+  try {
+    const result = await CheckoutAttempt.updateOne(
+      { ...claimFilter, sessionId: session.id },
+      {
+        $set: {
+          state: "ready",
           gatewayUrl: session.url,
           reusableUntil: new Date(session.expires_at * 1000),
           updatedAt: new Date(),
@@ -252,4 +293,310 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     );
   }
   return { orderId, sessionId: session.id, checkoutUrl: session.url };
+}
+
+export type StripeRecoveryAction =
+  | "restore_checkout"
+  | "settle_payment"
+  | "release_claim"
+  | "manual_review"
+  | "no_change";
+
+export interface StripeRecoveryInput {
+  orderId: string;
+  sessionId: string;
+  apply: boolean;
+}
+
+export interface StripeRecoveryResult {
+  orderId: string;
+  sessionId: string | null;
+  action: StripeRecoveryAction;
+  applied: boolean;
+  reason: string;
+  attemptState: string;
+}
+
+const ORDER_ID_PATTERN = /^[0-9a-f]{24}$/i;
+const STRIPE_SESSION_PATTERN = /^cs_[a-zA-Z0-9_]+$/;
+
+/**
+ * Corroborates a retrieved Stripe session against the stored attempt. Any
+ * difference is a reason to keep the attempt in manual review: money is never
+ * moved on a session that does not belong to this attempt, at this amount.
+ */
+function recoveryMismatchReason(
+  attempt: ICheckoutAttempt,
+  session: Stripe.Checkout.Session,
+  sessionId: string,
+): SettlementReason | undefined {
+  if (session.livemode) return "validation_mismatch";
+  if (
+    session.object !== "checkout.session" ||
+    session.id !== sessionId ||
+    session.mode !== "payment"
+  )
+    return "transaction_mismatch";
+  if (attempt.provider !== "stripe") return "provider_conflict";
+  if (session.metadata?.orderId !== String(attempt._id))
+    return "transaction_mismatch";
+  if (
+    attempt.attemptId &&
+    session.metadata?.attemptId !== attempt.attemptId
+  )
+    return "transaction_mismatch";
+  if (attempt.sessionId && attempt.sessionId !== session.id)
+    return "transaction_mismatch";
+  if (session.currency !== "bdt" || attempt.currency !== "BDT")
+    return "currency_mismatch";
+  const minor = Math.round(attempt.amount * 100);
+  if (!Number.isSafeInteger(minor) || session.amount_total !== minor)
+    return "amount_mismatch";
+  return undefined;
+}
+
+/** Conditional on still being the same uncertain claim; never overwrites. */
+async function flagRecoveryReview(
+  attempt: ICheckoutAttempt,
+  reason: SettlementReason,
+): Promise<boolean> {
+  const result = await CheckoutAttempt.updateOne(
+    { _id: attempt._id, tranId: attempt.tranId, state: "uncertain" },
+    {
+      $set: {
+        state: "review",
+        settlementOutcome: "manual_review",
+        settlementReason: reason,
+        settlementAt: new Date(),
+        updatedAt: new Date(),
+      },
+      $unset: { reusableUntil: 1 },
+    },
+    { runValidators: true },
+  );
+  return result.matchedCount === 1;
+}
+
+function recoverySessionIdFilter(
+  attempt: ICheckoutAttempt,
+  sessionId: string,
+) {
+  return {
+    _id: attempt._id,
+    tranId: attempt.tranId,
+    provider: "stripe",
+    state: "uncertain",
+    // Accept a missing sessionId or the one this run already verified.
+    $or: [{ sessionId: null }, { sessionId }],
+  } as mongoose.QueryFilter<ICheckoutAttempt>;
+}
+
+/**
+ * Recovers a checkout attempt whose Stripe session was created but never
+ * recorded (for example after a gateway URL validation failure). Dry-run by
+ * default: only `apply: true` writes, and every write is a conditional atomic
+ * update that a concurrent webhook or operator can only win once.
+ */
+export async function recoverStripeCheckoutAttempt(
+  input: StripeRecoveryInput,
+): Promise<StripeRecoveryResult> {
+  const orderId = (input.orderId ?? "").trim();
+  const sessionId = (input.sessionId ?? "").trim();
+  if (!ORDER_ID_PATTERN.test(orderId))
+    throw httpError(400, "Invalid order id");
+  if (!STRIPE_SESSION_PATTERN.test(sessionId))
+    throw httpError(400, "Invalid Stripe session id");
+
+  const attempt = await CheckoutAttempt.findOne({ _id: orderId }).lean();
+  if (!attempt) throw httpError(404, "Checkout attempt not found");
+
+  const base = {
+    orderId,
+    sessionId: attempt.sessionId ?? sessionId,
+    attemptState: attempt.state,
+  };
+
+  // Anything but an uncertain claim is ambiguous or terminal: preserve it.
+  if (attempt.state !== "uncertain") {
+    return {
+      ...base,
+      action: "no_change",
+      applied: false,
+      reason: `attempt_state_${attempt.state}`,
+    };
+  }
+
+  let stripe;
+  try {
+    stripe = getStripeClient();
+  } catch {
+    throw httpError(503, "Stripe checkout is not configured");
+  }
+  let session: Stripe.Checkout.Session;
+  try {
+    session = await stripe.checkout.sessions.retrieve(sessionId);
+  } catch {
+    throw httpError(502, "Stripe session could not be retrieved");
+  }
+
+  const mismatch = recoveryMismatchReason(attempt, session, sessionId);
+  if (mismatch) {
+    const applied = input.apply
+      ? await flagRecoveryReview(attempt, mismatch)
+      : false;
+    return {
+      ...base,
+      sessionId,
+      action: "manual_review",
+      applied,
+      reason: mismatch,
+    };
+  }
+
+  const expiresAt = Number.isFinite(session.expires_at)
+    ? new Date(session.expires_at * 1000)
+    : undefined;
+
+  if (session.payment_status === "paid") {
+    if (!input.apply)
+      return {
+        ...base,
+        sessionId,
+        action: "settle_payment",
+        applied: false,
+        reason: "session_paid",
+      };
+    // Record the verified session id first: settlement looks attempts up by it.
+    const saved = await CheckoutAttempt.updateOne(
+      recoverySessionIdFilter(attempt, session.id),
+      {
+        $set: {
+          sessionId: session.id,
+          ...(session.payment_intent
+            ? {
+                paymentIntentId:
+                  typeof session.payment_intent === "string"
+                    ? session.payment_intent
+                    : session.payment_intent.id,
+              }
+            : {}),
+          updatedAt: new Date(),
+        },
+      },
+      { runValidators: true },
+    );
+    if (saved.matchedCount !== 1)
+      return {
+        ...base,
+        action: "no_change",
+        applied: false,
+        reason: "attempt_changed",
+      };
+    // Reuse the verified atomic settlement; it re-checks identity, order and
+    // stock under the same conditional claims as a live webhook.
+    const outcome = await processStripeEvent({
+      id: `evt_recovery_${session.id}`,
+      object: "event",
+      livemode: false,
+      type: "checkout.session.completed",
+      created: Math.floor(Date.now() / 1000),
+      data: { object: session },
+    } as unknown as Stripe.Event);
+    return {
+      ...base,
+      sessionId,
+      action: "settle_payment",
+      applied: true,
+      reason: `settlement_${outcome.outcome}`,
+    };
+  }
+
+  if (session.status === "expired") {
+    if (!input.apply)
+      return {
+        ...base,
+        sessionId,
+        action: "release_claim",
+        applied: false,
+        reason: "session_expired",
+      };
+    const released = await CheckoutAttempt.updateOne(
+      recoverySessionIdFilter(attempt, session.id),
+      {
+        $set: {
+          state: "rejected",
+          sessionId: session.id,
+          updatedAt: new Date(),
+        },
+        $unset: { gatewayUrl: 1, reusableUntil: 1, sessionKey: 1 },
+      },
+      { runValidators: true },
+    );
+    return {
+      ...base,
+      sessionId,
+      action: released.matchedCount === 1 ? "release_claim" : "no_change",
+      applied: released.matchedCount === 1,
+      reason: released.matchedCount === 1 ? "session_expired" : "attempt_changed",
+    };
+  }
+
+  if (
+    session.status === "open" &&
+    session.url &&
+    isTrustedStripeCheckoutUrl(session.url) &&
+    expiresAt &&
+    expiresAt.getTime() > Date.now()
+  ) {
+    if (!input.apply)
+      return {
+        ...base,
+        sessionId,
+        action: "restore_checkout",
+        applied: false,
+        reason: "session_open",
+      };
+    const restored = await CheckoutAttempt.updateOne(
+      recoverySessionIdFilter(attempt, session.id),
+      {
+        $set: {
+          state: "ready",
+          sessionId: session.id,
+          gatewayUrl: session.url,
+          reusableUntil: expiresAt,
+          updatedAt: new Date(),
+        },
+      },
+      { runValidators: true },
+    );
+    if (restored.matchedCount !== 1)
+      return {
+        ...base,
+        action: "no_change",
+        applied: false,
+        reason: "attempt_changed",
+      };
+    return {
+      ...base,
+      sessionId,
+      action: "restore_checkout",
+      applied: true,
+      reason: "session_open",
+    };
+  }
+
+  // Open session with an unusable URL, or an asynchronous/unknown state:
+  // ambiguous, so preserve it for manual review instead of guessing.
+  const reason: SettlementReason =
+    session.status === "open" ? "validation_mismatch" : "risk_review";
+  const applied = input.apply
+    ? await flagRecoveryReview(attempt, reason)
+    : false;
+  return {
+    ...base,
+    sessionId,
+    action: "manual_review",
+    applied,
+    reason,
+  };
 }

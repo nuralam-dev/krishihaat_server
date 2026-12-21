@@ -42,7 +42,10 @@ import { CheckoutAttempt } from "./checkout-attempt.model.js";
 import type { ICheckoutAttempt } from "./checkout-attempt.model.js";
 import paymentRouter from "./payment.route.js";
 import { validatePayment, queryTransaction } from "./payment.gateway.js";
-import { initStripeCheckout } from "./stripe-checkout.service.js";
+import {
+  initStripeCheckout,
+  isTrustedStripeCheckoutUrl,
+} from "./stripe-checkout.service.js";
 
 const orderId = "507f1f77bcf86cd799439011";
 const buyerEmail = "buyer@example.com";
@@ -408,6 +411,18 @@ describe("Stripe checkout", () => {
     );
     expect(records.get(orderId)?.state).toBe("uncertain");
   });
+  it("records the provider session id before rejecting the gateway url", async () => {
+    createSession.mockResolvedValueOnce(
+      session({ url: "https://evil.example/c/pay/cs_test_1" }),
+    );
+    await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
+      { status: 502 },
+    );
+    expect(records.get(orderId)).toMatchObject({
+      state: "uncertain",
+      sessionId: "cs_test_1",
+    });
+  });
   it("blocks expired ready sessions", async () => {
     await initStripeCheckout(buyerEmail, orderId);
     records.get(orderId)!.reusableUntil = new Date(0);
@@ -427,5 +442,49 @@ describe("Stripe checkout", () => {
       { status: 409 },
     );
     expect(createSession).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("isTrustedStripeCheckoutUrl", () => {
+  it.each([
+    "https://checkout.stripe.com/c/pay/cs_test_abc123",
+    "https://checkout.stripe.com/g/pay/cs_test_abc123",
+    // Query and fragment travel untouched with the original string.
+    "https://checkout.stripe.com/g/pay/cs_test_abc123?session_id=cs_test_abc123#frag",
+    "https://checkout.stripe.com/c/pay/cs_test_abc123#frag",
+  ])("accepts trusted checkout url %s", (value) => {
+    expect(isTrustedStripeCheckoutUrl(value)).toBe(true);
+  });
+
+  it.each([
+    "https://evil.com/c/pay/cs_test_abc123",
+    "https://checkout.stripe.com.evil.com/c/pay/cs_test_abc123",
+    "https://evilcheckout.stripe.com/g/pay/cs_test_abc123",
+    "http://checkout.stripe.com/g/pay/cs_test_abc123",
+    "https://checkout.stripe.com:8443/g/pay/cs_test_abc123",
+    "https://user:pass@checkout.stripe.com/g/pay/cs_test_abc123",
+    // Prefix with no session id is not a payment link.
+    "https://checkout.stripe.com/c/pay/",
+    "https://checkout.stripe.com/g/pay/",
+    "https://checkout.stripe.com/other/pay/cs_test_abc123",
+    "not a url",
+    "",
+  ])("rejects untrusted checkout url %s", (value) => {
+    expect(isTrustedStripeCheckoutUrl(value)).toBe(false);
+  });
+
+  it("accepts the observed g/pay gateway url end to end", async () => {
+    createSession.mockResolvedValueOnce(
+      session({ url: "https://checkout.stripe.com/g/pay/cs_test_1" }),
+    );
+    await expect(initStripeCheckout(buyerEmail, orderId)).resolves.toEqual({
+      orderId,
+      sessionId: "cs_test_1",
+      checkoutUrl: "https://checkout.stripe.com/g/pay/cs_test_1",
+    });
+    expect(records.get(orderId)).toMatchObject({
+      state: "ready",
+      gatewayUrl: "https://checkout.stripe.com/g/pay/cs_test_1",
+    });
   });
 });

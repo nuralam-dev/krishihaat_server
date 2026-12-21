@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 
 import * as batchService from "./batch.service.js";
 import type {
+  BatchOrdersQuery,
   CreateBatchBody,
   IdParams,
   ListBatchesQuery,
@@ -131,4 +132,15 @@ export async function getMyBatch(req: Request, res: Response): Promise<void> {
   const { params } = validated<{ params: IdParams }>(res);
   const data = await batchService.getMyBatch(params.id, email);
   res.status(200).json({ success: true, data });
+}
+
+export async function batchOrders(req: Request, res: Response): Promise<void> {
+  const email = req.user?.email;
+  if (!email) {
+    res.status(401).json({ success: false, message: "Authentication required" });
+    return;
+  }
+  const { params, query } = validated<{ params: IdParams; query: BatchOrdersQuery }>(res);
+  const result = await batchService.listBatchOrders(params.id, email, query);
+  res.status(200).json({ success: true, message: "Batch orders retrieved", ...result });
 }

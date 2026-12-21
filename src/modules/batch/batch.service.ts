@@ -3,11 +3,13 @@ import type mongoose from "mongoose";
 
 import { mongoClient } from "../../config/database.js";
 import { Crop } from "../crop/crop.model.js";
+import { Payment } from "../payment/payment.model.js";
 import { Order } from "../order/order.model.js";
 import * as userService from "../user/user.service.js";
 import { Batch } from "./batch.model.js";
 import type { BatchStatus, IBatch } from "./batch.interface.js";
 import type {
+  BatchOrdersQuery,
   CreateBatchBody,
   ListBatchesQuery,
   MyBatchesQuery,
@@ -350,4 +352,39 @@ export async function getMyBatch(batchId: string, operatorEmail: string) {
   }, publicProjection).lean();
   if (!batch) throw httpError(404, "Batch not found");
   return batch;
+}
+
+// Keep the dashboard rules: paid confirmed/fulfilled kg, and successful
+// payments counted once per order (including the earliest successful retry).
+export async function listBatchOrders(batchId: string, operatorEmail: string, query: BatchOrdersQuery) {
+  const { id, batch } = await findOwnBatch(batchId, operatorEmail);
+  const scope = { batchId: id, operatorEmail };
+  const [data, totalOrders, sold, revenue] = await Promise.all([
+    Order.find(scope, {
+      _id: 1, buyerName: 1, buyerPhone: 1, deliveryDistrict: 1,
+      deliveryAddress: 1, quantityKg: 1, totalAmount: 1, status: 1, paymentStatus: 1,
+    }).sort({ createdAt: -1, _id: -1 }).skip((query.page - 1) * query.limit).limit(query.limit).lean(),
+    Order.countDocuments(scope),
+    Order.aggregate<{ totalKgSold: number }>([
+      { $match: { ...scope, status: { $in: ["confirmed", "dispatched", "delivered"] }, paymentStatus: "paid" } },
+      { $group: { _id: null, totalKgSold: { $sum: "$quantityKg" } } },
+    ]),
+    Payment.aggregate<{ totalRevenue: number }>([
+      { $match: { ...scope, status: "VALID" } },
+      { $sort: { createdAt: 1, _id: 1 } },
+      { $group: { _id: "$orderId", amount: { $first: "$amount" } } },
+      { $group: { _id: null, totalRevenue: { $sum: "$amount" } } },
+    ]),
+  ]);
+  const kg = sold[0]?.totalKgSold ?? 0;
+  return {
+    data,
+    meta: { page: query.page, limit: query.limit, total: totalOrders, totalPages: Math.ceil(totalOrders / query.limit) },
+    summary: {
+      totalOrders,
+      totalKgSold: Math.round((kg + Number.EPSILON * Math.max(1, Math.abs(kg))) * 100) / 100,
+      availableKg: batch.availableKg,
+      totalRevenue: revenue[0]?.totalRevenue ?? 0,
+    },
+  };
 }

@@ -18,7 +18,8 @@
     "seed:stripe-test": "tsx src/scripts/seedStripeTest.ts",
     "seed:demo": "tsx src/scripts/seedDemo.ts",
     "cleanup:demo": "tsx src/scripts/cleanupDemo.ts",
-    "seed:images": "tsx src/scripts/updateDemoImages.ts"
+    "seed:images": "tsx src/scripts/updateDemoImages.ts",
+    "recover:stripe": "tsx src/scripts/recoverStripeAttempt.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.30",

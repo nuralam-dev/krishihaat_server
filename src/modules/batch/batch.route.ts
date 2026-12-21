@@ -7,6 +7,7 @@ import { validateRequest } from "../../middlewares/validateRequest.js";
 import * as batchController from "./batch.controller.js";
 import {
   batchDetailSchema,
+  batchOrdersSchema,
   latestBatchesSchema,
   listBatchesSchema,
   myBatchesSchema,
@@ -41,6 +42,13 @@ router.get(
   requireRole("operator"),
   validateRequest(batchDetailSchema),
   batchController.getMyBatch,
+);
+router.get(
+  "/:id/orders",
+  requireAuth,
+  requireRole("operator"),
+  validateRequest(batchOrdersSchema),
+  batchController.batchOrders,
 );
 router.get(
   "/:id",

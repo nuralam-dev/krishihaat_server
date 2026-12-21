@@ -58,6 +58,7 @@ export async function getOperatorDashboard(operatorEmail: string) {
     totalOrders,
     pendingOrders,
     deliveredOrders,
+    kgSold,
     revenue,
     recentOrders,
   ] = await Promise.all([
@@ -66,6 +67,19 @@ export async function getOperatorDashboard(operatorEmail: string) {
     Order.countDocuments(scope),
     Order.countDocuments({ ...scope, status: "pending" }),
     Order.countDocuments({ ...scope, status: "delivered" }),
+    // Kg sold reuses the buyer rule: only fulfilled/confirmed paid orders
+    // count, so cancelled, refund_pending, failed, pending and unpaid orders
+    // never add stock to the operator's total.
+    Order.aggregate<{ totalKgSold: number }>([
+      {
+        $match: {
+          ...scope,
+          status: { $in: [...PURCHASED_STATUSES] },
+          paymentStatus: "paid",
+        },
+      },
+      { $group: { _id: null, totalKgSold: { $sum: "$quantityKg" } } },
+    ]),
     Payment.aggregate<RevenueSummary>([
       { $match: { ...scope, status: "VALID" } },
       // Deduplicate before filtering months so a later successful retry
@@ -119,6 +133,7 @@ export async function getOperatorDashboard(operatorEmail: string) {
     totalOrders,
     pendingOrders,
     deliveredOrders,
+    totalKgSold: roundBdt(kgSold[0]?.totalKgSold ?? 0),
     totalRevenue: summary?.total[0]?.revenue ?? 0,
     monthlyRevenue: months.map((key) => ({
       month: key,

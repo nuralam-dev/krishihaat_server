@@ -12,15 +12,22 @@ vi.mock("../../middlewares/requireAuth.js", () => ({
     }
     req.user = {
       id: "buyer-id",
-      email: role === "missing-email" ? "" : "buyer@example.com",
-      role: role === "operator" || role === "admin" ? role : "user",
+      email: role.endsWith("missing-email") ? "" : "buyer@example.com",
+      role:
+        role === "operator-missing-email"
+          ? "operator"
+          : role === "operator" || role === "admin"
+            ? role
+            : "user",
       isVerified: true,
     };
     next();
   }) satisfies RequestHandler,
 }));
 
+import { Batch } from "../batch/batch.model.js";
 import { Order } from "../order/order.model.js";
+import { Payment } from "../payment/payment.model.js";
 import dashboardRouter from "./dashboard.route.js";
 
 const app = express();
@@ -32,7 +39,9 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("GET /api/dashboard/buyer authorization", () => {
   it("requires authentication, the user role and an email before aggregating", async () => {
-    const aggregate = vi.spyOn(Order, "aggregate").mockResolvedValue([] as never);
+    const aggregate = vi
+      .spyOn(Order, "aggregate")
+      .mockResolvedValue([] as never);
 
     await supertest(app).get("/api/dashboard/buyer").expect(401);
     for (const role of ["operator", "admin"]) {
@@ -50,7 +59,9 @@ describe("GET /api/dashboard/buyer authorization", () => {
   });
 
   it("keeps the operator dashboard restricted while serving buyers", async () => {
-    const aggregate = vi.spyOn(Order, "aggregate").mockResolvedValue([] as never);
+    const aggregate = vi
+      .spyOn(Order, "aggregate")
+      .mockResolvedValue([] as never);
 
     await supertest(app)
       .get("/api/dashboard/operator")
@@ -94,7 +105,9 @@ describe("GET /api/dashboard/buyer aggregation", () => {
 
     const pipeline = aggregate.mock.calls[0][0] as unknown as Row[];
     expect(pipeline).toHaveLength(2);
-    expect(pipeline[0]).toEqual({ $match: { buyerEmail: "buyer@example.com" } });
+    expect(pipeline[0]).toEqual({
+      $match: { buyerEmail: "buyer@example.com" },
+    });
 
     const facet = (pipeline[1] as { $facet: Record<string, Row[]> }).$facet;
     expect(Object.keys(facet).sort()).toEqual([
@@ -172,5 +185,144 @@ describe("GET /api/dashboard/buyer aggregation", () => {
       totalKgPurchased: 7.78,
       totalSpent: 5000,
     });
+  });
+});
+
+describe("GET /api/dashboard/operator statistics", () => {
+  function mockReads() {
+    const batches = vi.spyOn(Batch, "countDocuments").mockResolvedValue(0);
+    const orders = vi.spyOn(Order, "countDocuments").mockResolvedValue(0);
+    const kg = vi.spyOn(Order, "aggregate").mockResolvedValue([] as never);
+    const revenue = vi
+      .spyOn(Payment, "aggregate")
+      .mockResolvedValue([] as never);
+    const lean = vi.fn().mockResolvedValue([]);
+    const limit = vi.fn().mockReturnValue({ lean });
+    const sort = vi.fn().mockReturnValue({ limit });
+    const recent = vi.spyOn(Order, "find").mockReturnValue({ sort } as never);
+    return { batches, orders, kg, revenue, recent, sort, limit };
+  }
+
+  it("requires an authenticated operator with an email before reading statistics", async () => {
+    const reads = mockReads();
+    await supertest(app).get("/api/dashboard/operator").expect(401);
+    for (const role of ["user", "admin"]) {
+      await supertest(app)
+        .get("/api/dashboard/operator")
+        .set("Authorization", role)
+        .expect(403);
+    }
+    await supertest(app)
+      .get("/api/dashboard/operator")
+      .set("Authorization", "operator-missing-email")
+      .expect(401);
+    for (const read of [
+      reads.batches,
+      reads.orders,
+      reads.kg,
+      reads.revenue,
+      reads.recent,
+    ]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+  });
+
+  it("preserves response fields and scopes every read to the authenticated operator", async () => {
+    const reads = mockReads();
+    reads.batches.mockResolvedValueOnce(9).mockResolvedValueOnce(3);
+    reads.orders
+      .mockResolvedValueOnce(12)
+      .mockResolvedValueOnce(2)
+      .mockResolvedValueOnce(5);
+    reads.kg.mockResolvedValue([{ totalKgSold: 42.125 }] as never);
+    reads.revenue.mockResolvedValue([
+      {
+        total: [{ revenue: 12345.5 }],
+        monthly: [],
+      },
+    ] as never);
+
+    const response = await supertest(app)
+      .get("/api/dashboard/operator")
+      .query({ operatorEmail: "other@example.com" })
+      .set("Authorization", "operator")
+      .expect(200);
+    expect(response.body).toEqual({
+      success: true,
+      data: {
+        totalHarvests: 9,
+        activeHarvests: 3,
+        totalOrders: 12,
+        pendingOrders: 2,
+        deliveredOrders: 5,
+        totalKgSold: 42.13,
+        totalRevenue: 12345.5,
+        monthlyRevenue: expect.any(Array),
+        recentOrders: [],
+      },
+    });
+    const scope = { operatorEmail: "buyer@example.com" };
+    expect(reads.batches.mock.calls).toEqual([
+      [scope],
+      [{ ...scope, status: "open" }],
+    ]);
+    expect(reads.orders.mock.calls).toEqual([
+      [scope],
+      [{ ...scope, status: "pending" }],
+      [{ ...scope, status: "delivered" }],
+    ]);
+    // An allowlist excludes cancelled/failed/pending orders, while paid
+    // excludes unpaid and refund_pending even for delivered orders.
+    expect(reads.kg).toHaveBeenCalledExactlyOnceWith([
+      {
+        $match: {
+          ...scope,
+          status: { $in: ["confirmed", "dispatched", "delivered"] },
+          paymentStatus: "paid",
+        },
+      },
+      { $group: { _id: null, totalKgSold: { $sum: "$quantityKg" } } },
+    ]);
+    const revenuePipeline = reads.revenue.mock.calls[0][0] as unknown as Row[];
+    expect(revenuePipeline[0]).toEqual({
+      $match: { ...scope, status: "VALID" },
+    });
+    expect(revenuePipeline[2]).toEqual({
+      $group: {
+        _id: "$orderId",
+        amount: { $first: "$amount" },
+        createdAt: { $first: "$createdAt" },
+      },
+    });
+    expect(reads.recent.mock.calls[0][0]).toEqual(scope);
+    expect(reads.sort).toHaveBeenCalledWith({ createdAt: -1, _id: -1 });
+    expect(reads.limit).toHaveBeenCalledWith(5);
+    expect(response.body.data.monthlyRevenue).toHaveLength(6);
+  });
+
+  it("returns zero statistics and six empty revenue months when no records match", async () => {
+    mockReads();
+    const response = await supertest(app)
+      .get("/api/dashboard/operator")
+      .set("Authorization", "operator")
+      .expect(200);
+    expect(response.body.data).toEqual({
+      totalHarvests: 0,
+      activeHarvests: 0,
+      totalOrders: 0,
+      pendingOrders: 0,
+      deliveredOrders: 0,
+      totalKgSold: 0,
+      totalRevenue: 0,
+      monthlyRevenue: expect.any(Array),
+      recentOrders: [],
+    });
+    expect(response.body.data.monthlyRevenue).toHaveLength(6);
+    for (const month of response.body.data.monthlyRevenue) {
+      expect(month).toEqual({
+        month: expect.stringMatching(/^\d{4}-\d{2}$/),
+        revenue: 0,
+      });
+    }
   });
 });
