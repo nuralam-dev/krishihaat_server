@@ -6,6 +6,7 @@ import { pinoHttp } from "pino-http";
 import { toNodeHandler } from "better-auth/node";
 
 import { env } from "./config/env.js";
+import { connectDatabase } from "./config/database.js";
 import { auth } from "./lib/auth.js";
 import adminRouter from "./modules/admin/admin.route.js";
 import aiRouter from "./modules/ai/ai.route.js";
@@ -30,6 +31,13 @@ app.use(
     credentials: true,
   }),
 );
+// Vercel imports this app without running server.ts. Initialize the shared
+// database before any API handler, without consuming the request body.
+app.use("/api", async (_req, _res, next) => {
+  await connectDatabase();
+  next();
+});
+
 // Stripe verifies the exact signed bytes, before any JSON parser or buyer auth.
 app.post(
   "/api/payments/stripe/webhook",

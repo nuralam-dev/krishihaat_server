@@ -39,16 +39,25 @@ function sanitizeMessage(error: unknown): string {
   return message.replace(/mongodb(\+srv)?:\/\/\S+/gi, "[redacted-mongodb-uri]");
 }
 
-export async function connectDatabase(): Promise<void> {
-  try {
-    // The client must be connected before Mongoose can adopt it.
-    await client.connect();
-    // Hand the already-connected client to Mongoose instead of letting it
-    // create a second, independent connection.
-    await mongoose.connection.setClient(client);
-    logger.info("MongoDB connected");
-  } catch (error) {
-    const reason = sanitizeMessage(error);
-    throw new Error(`MongoDB connection failed: ${reason}`);
-  }
+// Keep both pending and successful initialization across warm requests. A failed
+// attempt is cleared so a later request can retry using the same client.
+let connectionPromise: Promise<void> | undefined;
+
+export function connectDatabase(): Promise<void> {
+  connectionPromise ??= (async () => {
+    try {
+      // The client must be connected before Mongoose can adopt it.
+      await client.connect();
+      // Hand the already-connected client to Mongoose instead of letting it
+      // create a second, independent connection.
+      await mongoose.connection.setClient(client);
+      logger.info("MongoDB connected");
+    } catch (error) {
+      connectionPromise = undefined;
+      const reason = sanitizeMessage(error);
+      throw new Error(`MongoDB connection failed: ${reason}`);
+    }
+  })();
+
+  return connectionPromise;
 }
