@@ -107,6 +107,7 @@ beforeEach(() => {
   batch = {
     status: "open",
     harvestDate: new Date(Date.now() + 86_400_000),
+    minOrderKg: 1,
     availableKg: 10,
   };
   vi.spyOn(Order, "findOne").mockImplementation(((filter: {
@@ -312,6 +313,8 @@ describe("Stripe checkout", () => {
     { status: "cancelled" },
     { harvestDate: new Date(0) },
     { harvestDate: new Date("invalid") },
+    { minOrderKg: 6 },
+    { minOrderKg: NaN },
   ])("rejects unavailable batch %j", async (patch) => {
     Object.assign(batch!, patch);
     await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(

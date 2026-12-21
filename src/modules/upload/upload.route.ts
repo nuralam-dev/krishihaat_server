@@ -39,10 +39,20 @@ const receiveImage: RequestHandler = (req, res, next) => {
 };
 
 const router = Router();
+// Batch images stay operator-only.
 router.post(
   "/image",
   requireAuth,
   requireVerifiedOperator,
+  receiveImage,
+  createImage,
+);
+
+// Profile photos: any signed-in account (buyers included) uploads through the
+// same hardened pipeline; the returned URL is saved via PATCH /api/users/me.
+router.post(
+  "/profile-image",
+  requireAuth,
   receiveImage,
   createImage,
 );

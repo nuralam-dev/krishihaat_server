@@ -32,7 +32,7 @@ npm run dev
 
 ## Health check
 
-`GET http://localhost:5000/health`
+`GET http://localhost:5001/health`
 
 ```json
 {
@@ -41,4 +41,4 @@ npm run dev
 }
 ```
 
-The port defaults to `5000` and can be overridden with `PORT`. The allowed frontend origin is read from `CLIENT_URL` (default `http://localhost:3000`).
+The port defaults to `5001` and can be overridden with `PORT`. The allowed frontend origin is read from `CLIENT_URL` (default `http://localhost:3000`).

@@ -191,3 +191,67 @@ describe("POST /api/uploads/image (mocked ImgBB; no live uploads)", () => {
     expect(AbortSignal.timeout).toHaveBeenCalledWith(15_000);
   });
 });
+
+describe("POST /api/uploads/profile-image (buyer profile photos)", () => {
+  function profileRequest() {
+    return supertest(app).post("/api/uploads/profile-image");
+  }
+
+  it("requires authentication and accepts a buyer's photo", async () => {
+    await profileRequest().expect(401);
+
+    upstream();
+    const response = await profileRequest()
+      .set("Authorization", "user")
+      .attach("image", png, { filename: "photo.png", contentType: "image/png" })
+      .expect(201);
+    expect(response.body).toEqual({ success: true, data: { url: imageUrl } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts any signed-in account without operator verification", async () => {
+    upstream();
+    await profileRequest()
+      .set("Authorization", "operator")
+      .attach("image", png, { filename: "photo.png", contentType: "image/png" })
+      .expect(201);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps batch images restricted to verified operators", async () => {
+    // The buyer who may upload a profile photo still cannot upload a batch image.
+    upstream();
+    await supertest(app)
+      .post("/api/uploads/image")
+      .set("Authorization", "user")
+      .expect(403);
+    await supertest(app)
+      .post("/api/uploads/image")
+      .set("Authorization", "operator")
+      .expect(403);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("validates file type and size before calling the upload service", async () => {
+    upstream();
+    await profileRequest()
+      .set("Authorization", "user")
+      .attach("image", Buffer.from("<svg/>"), {
+        filename: "photo.png",
+        contentType: "image/png",
+      })
+      .expect(400);
+    await profileRequest()
+      .set("Authorization", "user")
+      .attach("image", Buffer.from("GIF89a"), {
+        filename: "photo.gif",
+        contentType: "image/gif",
+      })
+      .expect(400);
+    await profileRequest()
+      .set("Authorization", "user")
+      .attach("image", Buffer.alloc(MAX_IMAGE_BYTES + 1), "large.png")
+      .expect(413);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

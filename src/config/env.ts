@@ -43,7 +43,7 @@ const stripeConfigSchema = z
 // Integrations may be omitted; supplied configuration must be valid.
 const envSchema = z
   .object({
-    PORT: z.coerce.number().int().default(5000),
+    PORT: z.coerce.number().int().default(5001),
     NODE_ENV: z
       .enum(["development", "test", "production"])
       .default("development"),

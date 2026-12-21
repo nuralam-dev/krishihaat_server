@@ -92,6 +92,8 @@ export function paymentCallback(kind: CallbackKind): RequestHandler {
 export function paymentCallbackParseError(
   kind: CallbackKind,
 ): ErrorRequestHandler {
+  // Express only registers 4-arg functions as error handlers.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   return (_error, _req, res, _next) => {
     res.setHeader("Cache-Control", "no-store");
     if (kind !== "ipn") {

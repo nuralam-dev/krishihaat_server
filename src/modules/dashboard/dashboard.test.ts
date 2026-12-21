@@ -1,0 +1,176 @@
+import express from "express";
+import type { RequestHandler } from "express";
+import supertest from "supertest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../middlewares/requireAuth.js", () => ({
+  requireAuth: ((req, res, next) => {
+    const role = req.headers.authorization;
+    if (!role) {
+      res.status(401).json({ success: false });
+      return;
+    }
+    req.user = {
+      id: "buyer-id",
+      email: role === "missing-email" ? "" : "buyer@example.com",
+      role: role === "operator" || role === "admin" ? role : "user",
+      isVerified: true,
+    };
+    next();
+  }) satisfies RequestHandler,
+}));
+
+import { Order } from "../order/order.model.js";
+import dashboardRouter from "./dashboard.route.js";
+
+const app = express();
+app.use("/api/dashboard", dashboardRouter);
+
+type Row = Record<string, unknown>;
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("GET /api/dashboard/buyer authorization", () => {
+  it("requires authentication, the user role and an email before aggregating", async () => {
+    const aggregate = vi.spyOn(Order, "aggregate").mockResolvedValue([] as never);
+
+    await supertest(app).get("/api/dashboard/buyer").expect(401);
+    for (const role of ["operator", "admin"]) {
+      await supertest(app)
+        .get("/api/dashboard/buyer")
+        .set("Authorization", role)
+        .expect(403);
+    }
+    await supertest(app)
+      .get("/api/dashboard/buyer")
+      .set("Authorization", "missing-email")
+      .expect(401);
+
+    expect(aggregate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the operator dashboard restricted while serving buyers", async () => {
+    const aggregate = vi.spyOn(Order, "aggregate").mockResolvedValue([] as never);
+
+    await supertest(app)
+      .get("/api/dashboard/operator")
+      .set("Authorization", "user")
+      .expect(403);
+    expect(aggregate).not.toHaveBeenCalled();
+
+    await supertest(app)
+      .get("/api/dashboard/buyer")
+      .set("Authorization", "user")
+      .expect(200);
+    expect(aggregate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("GET /api/dashboard/buyer aggregation", () => {
+  it("scopes a single $facet pass to the authenticated buyer email", async () => {
+    const aggregate = vi.spyOn(Order, "aggregate").mockResolvedValue([
+      {
+        totals: [{ totalOrders: 6 }],
+        active: [{ activeOrders: 2 }],
+        purchased: [{ totalKgPurchased: 40, totalSpent: 4000 }],
+      },
+    ] as never);
+
+    const response = await supertest(app)
+      .get("/api/dashboard/buyer")
+      .set("Authorization", "user")
+      .expect(200);
+
+    expect(response.body).toEqual({
+      success: true,
+      data: {
+        totalOrders: 6,
+        activeOrders: 2,
+        totalKgPurchased: 40,
+        totalSpent: 4000,
+      },
+    });
+    expect(aggregate).toHaveBeenCalledTimes(1);
+
+    const pipeline = aggregate.mock.calls[0][0] as unknown as Row[];
+    expect(pipeline).toHaveLength(2);
+    expect(pipeline[0]).toEqual({ $match: { buyerEmail: "buyer@example.com" } });
+
+    const facet = (pipeline[1] as { $facet: Record<string, Row[]> }).$facet;
+    expect(Object.keys(facet).sort()).toEqual([
+      "active",
+      "purchased",
+      "totals",
+    ]);
+    expect(facet.totals).toEqual([
+      { $group: { _id: null, totalOrders: { $sum: 1 } } },
+    ]);
+    expect(facet.active[0]).toEqual({
+      $match: { status: { $in: ["confirmed", "dispatched"] } },
+    });
+    // Kg and spend count only fulfilled/active paid purchases: failed,
+    // pending, cancelled, unpaid and refund_pending orders never match.
+    expect(facet.purchased[0]).toEqual({
+      $match: {
+        status: { $in: ["confirmed", "dispatched", "delivered"] },
+        paymentStatus: "paid",
+      },
+    });
+    expect(facet.purchased[1]).toEqual({
+      $group: {
+        _id: null,
+        totalKgPurchased: { $sum: "$quantityKg" },
+        totalSpent: { $sum: "$totalAmount" },
+      },
+    });
+  });
+
+  it("returns the zeroed empty-state contract when no orders match", async () => {
+    const aggregate = vi.spyOn(Order, "aggregate");
+    // Both the no-document case and an all-empty $facet result.
+    for (const result of [
+      [],
+      [{ totals: [], active: [], purchased: [] }],
+    ] as unknown[]) {
+      aggregate.mockResolvedValue(result as never);
+
+      const response = await supertest(app)
+        .get("/api/dashboard/buyer")
+        .set("Authorization", "user")
+        .expect(200);
+
+      expect(response.body).toEqual({
+        success: true,
+        data: {
+          totalOrders: 0,
+          activeOrders: 0,
+          totalKgPurchased: 0,
+          totalSpent: 0,
+        },
+      });
+    }
+    expect(aggregate).toHaveBeenCalledTimes(2);
+  });
+
+  it("rounds purchased kg and BDT totals to two decimals", async () => {
+    vi.spyOn(Order, "aggregate").mockResolvedValue([
+      {
+        totals: [{ totalOrders: 3 }],
+        active: [{ activeOrders: 1 }],
+        purchased: [{ totalKgPurchased: 7.777, totalSpent: 4999.999 }],
+      },
+    ] as never);
+
+    const response = await supertest(app)
+      .get("/api/dashboard/buyer")
+      .set("Authorization", "user")
+      .expect(200);
+
+    expect(response.body.data).toEqual({
+      totalOrders: 3,
+      activeOrders: 1,
+      totalKgPurchased: 7.78,
+      totalSpent: 5000,
+    });
+  });
+});

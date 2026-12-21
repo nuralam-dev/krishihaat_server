@@ -7,6 +7,23 @@ interface RevenueSummary {
   monthly: { month: string; revenue: number }[];
 }
 
+// Orders that are under way or completed.
+const ACTIVE_STATUSES = ["confirmed", "dispatched"] as const;
+// Purchases count once fulfilled/active and paid: failed, unpaid,
+// refund_pending, pending and cancelled orders never add kg or spend.
+const PURCHASED_STATUSES = ["confirmed", "dispatched", "delivered"] as const;
+
+interface BuyerSummary {
+  totals: { totalOrders: number }[];
+  active: { activeOrders: number }[];
+  purchased: { totalKgPurchased: number; totalSpent: number }[];
+}
+
+function roundBdt(value: number): number {
+  // Same nudge the order service uses so x.xx5 ties round up.
+  return Math.round((value + Number.EPSILON * Math.max(1, Math.abs(value))) * 100) / 100;
+}
+
 const recentOrderProjection = {
   _id: 1,
   batchTitle: 1,
@@ -108,5 +125,48 @@ export async function getOperatorDashboard(operatorEmail: string) {
       revenue: monthlyTotals.get(key) ?? 0,
     })),
     recentOrders,
+  };
+}
+
+export async function getBuyerDashboard(buyerEmail: string) {
+  // One scoped aggregation pass over the buyerEmail index; $facet keeps the
+  // counts, kg and spend consistent within a single read.
+  const [summary] = await Order.aggregate<BuyerSummary>([
+    { $match: { buyerEmail } },
+    {
+      $facet: {
+        totals: [{ $group: { _id: null, totalOrders: { $sum: 1 } } }],
+        active: [
+          { $match: { status: { $in: [...ACTIVE_STATUSES] } } },
+          { $group: { _id: null, activeOrders: { $sum: 1 } } },
+        ],
+        purchased: [
+          {
+            $match: {
+              status: { $in: [...PURCHASED_STATUSES] },
+              paymentStatus: "paid",
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalKgPurchased: { $sum: "$quantityKg" },
+              totalSpent: { $sum: "$totalAmount" },
+            },
+          },
+        ],
+      },
+    },
+  ]);
+
+  const totals = summary?.totals[0];
+  const active = summary?.active[0];
+  const purchased = summary?.purchased[0];
+
+  return {
+    totalOrders: totals?.totalOrders ?? 0,
+    activeOrders: active?.activeOrders ?? 0,
+    totalKgPurchased: roundBdt(purchased?.totalKgPurchased ?? 0),
+    totalSpent: roundBdt(purchased?.totalSpent ?? 0),
   };
 }

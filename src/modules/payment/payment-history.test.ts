@@ -1,5 +1,4 @@
 import type { Request, RequestHandler, Response } from "express";
-import mongoose from "mongoose";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../config/env.js", () => ({ env: {} }));
@@ -32,6 +31,11 @@ import { Payment } from "./payment.model.js";
 import paymentRouter from "./payment.route.js";
 
 type Row = Record<string, unknown>;
+type HistoryBody = {
+  success: boolean;
+  data?: Row[];
+  meta?: { page: number; limit: number; total: number; totalPages: number };
+};
 let rows: Row[];
 const sort = vi.fn().mockReturnThis();
 const skip = vi.fn().mockReturnThis();
@@ -41,7 +45,7 @@ const fields = ["orderId", "batchId", "tranId", "cropName", "amount",
 const fetchMock = vi.fn();
 
 async function get(query: Row = {}, auth = "user", path = "/my-payments") {
-  return new Promise<{ status: number; body: any }>((resolve, reject) => {
+  return new Promise<{ status: number; body: HistoryBody }>((resolve, reject) => {
     let status = 200;
     const req = { method: "GET", url: path,
       headers: { authorization: auth || undefined }, query, params: {} } as unknown as Request;
@@ -132,7 +136,7 @@ describe("GET /api/payments/my-payments", () => {
   });
   it("omits optional cardType when absent and returns empty histories", async () => {
     delete rows[0].cardType;
-    expect((await get()).body.data[0]).not.toHaveProperty("cardType");
+    expect((await get()).body.data![0]).not.toHaveProperty("cardType");
     rows = [];
     expect((await get()).body).toEqual({ success: true, data: [],
       meta: { page: 1, limit: 10, total: 0, totalPages: 0 } });

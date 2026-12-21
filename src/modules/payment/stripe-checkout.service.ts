@@ -82,6 +82,11 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
   )
     throw httpError(409, "Batch harvest must be in the future");
   if (
+    !Number.isFinite(batch.minOrderKg) ||
+    order.quantityKg < batch.minOrderKg
+  )
+    throw httpError(409, "Quantity is below the minimum order kg");
+  if (
     !Number.isSafeInteger(order.quantityKg) ||
     order.quantityKg <= 0 ||
     !Number.isFinite(batch.availableKg) ||
