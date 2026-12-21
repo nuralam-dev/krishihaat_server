@@ -1,9 +1,7 @@
 import cors from "cors";
 import express from "express";
-import type { ErrorRequestHandler } from "express";
-// Select Helmet's CommonJS declaration consistently in tsc and Vercel's resolver.
-// eslint-disable-next-line @typescript-eslint/no-require-imports -- TypeScript emits createRequire for this ESM file.
-import helmet = require("helmet");
+import type { ErrorRequestHandler, RequestHandler } from "express";
+import helmet from "helmet";
 import { pinoHttp } from "pino-http";
 import { toNodeHandler } from "better-auth/node";
 
@@ -26,7 +24,14 @@ const app = express();
 
 app.disable("x-powered-by");
 
-app.use(helmet.default());
+// Vercel's TS resolver selects Helmet's CJS declarations for this ESM import.
+// Accept both export shapes while retaining a statically traceable import.
+function securityHeaders(
+  factory: (() => RequestHandler) | { default: () => RequestHandler },
+): RequestHandler {
+  return typeof factory === "function" ? factory() : factory.default();
+}
+app.use(securityHeaders(helmet));
 app.use(
   cors({
     origin: env.CLIENT_URL,
