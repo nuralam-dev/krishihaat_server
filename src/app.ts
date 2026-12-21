@@ -1,7 +1,7 @@
 import cors from "cors";
 import express from "express";
 import type { ErrorRequestHandler } from "express";
-import helmet from "helmet";
+import { default as helmet } from "helmet";
 import { pinoHttp } from "pino-http";
 import { toNodeHandler } from "better-auth/node";
 
