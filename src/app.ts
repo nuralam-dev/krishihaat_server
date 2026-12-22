@@ -5,9 +5,8 @@ import helmet from "helmet";
 import { pinoHttp } from "pino-http";
 import { toNodeHandler } from "better-auth/node";
 
-import { env } from "./config/env.js";
 import { connectDatabase } from "./config/database.js";
-import { auth } from "./lib/auth.js";
+import { auth, clientOrigins } from "./lib/auth.js";
 import adminRouter from "./modules/admin/admin.route.js";
 import aiRouter from "./modules/ai/ai.route.js";
 import batchRouter from "./modules/batch/batch.route.js";
@@ -32,9 +31,11 @@ function securityHeaders(
   return typeof factory === "function" ? factory() : factory.default();
 }
 app.use(securityHeaders(helmet));
+// The client app runs on its own origin, and Google sign-in posts to
+// /api/auth from that origin, so every client origin has to be allowed.
 app.use(
   cors({
-    origin: env.CLIENT_URL,
+    origin: clientOrigins,
     credentials: true,
   }),
 );

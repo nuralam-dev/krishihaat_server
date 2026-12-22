@@ -8,6 +8,31 @@ import { env } from "../config/env.js";
 
 const googleEnabled = Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
 
+// The browser client is served from its own origin, so BetterAuth must trust
+// it before it accepts the `Origin` header of the social sign-in request or
+// the absolute callbackURL it redirects to after Google consent. Values are
+// normalized to origins so a trailing slash in CLIENT_URL cannot make the
+// comparison against the request origin fail.
+export const clientOrigins = [
+  ...new Set(
+    [
+      env.CLIENT_URL,
+      "https://krishihaat-client-mu.vercel.app",
+      "http://localhost:3000",
+    ].map((value) => new URL(value).origin),
+  ),
+];
+
+// A cookie can only be sent from `https://krishihaat-client-mu.vercel.app` to
+// `https://krishihaat-server-rho.vercel.app` when it is marked
+// `SameSite=None; Secure`. BetterAuth defaults to `SameSite=Lax`, which the
+// browser silently drops on cross-site XHR, so login "succeeds" but
+// `useSession` on the client stays empty. `SameSite=None` is rejected by
+// browsers unless `Secure` is also set, so the two travel together, and
+// `httpOnly` keeps the session cookie out of reach of page script.
+const crossSiteCookies =
+  env.NODE_ENV === "production" || env.BETTER_AUTH_URL.startsWith("https://");
+
 // Registration accepts only `user` or `operator`. Anything else - `admin`
 // included - is downgraded to `user`.
 function normalizeRole(value: unknown): "user" | "operator" {
@@ -26,7 +51,17 @@ function isValidPassword(password: unknown): boolean {
 export const auth = betterAuth({
   baseURL: env.BETTER_AUTH_URL,
   secret: env.BETTER_AUTH_SECRET,
-  trustedOrigins: [env.CLIENT_URL],
+  trustedOrigins: clientOrigins,
+  advanced: {
+    // Spread over BetterAuth's per-cookie defaults (`secure`, `sameSite: "lax"`,
+    // `httpOnly`) for every cookie it issues, so the session cookie survives the
+    // cross-site hop in production. A plain `http://` BETTER_AUTH_URL (local
+    // development) keeps the Lax default, where `SameSite=None` would be
+    // rejected by the browser anyway.
+    defaultCookieAttributes: crossSiteCookies
+      ? { sameSite: "none", secure: true, httpOnly: true }
+      : undefined,
+  },
   database: mongodbAdapter(db, { client: mongoClient }),
   user: {
     // User collection name.
