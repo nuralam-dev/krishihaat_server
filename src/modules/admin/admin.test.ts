@@ -1,12 +1,18 @@
 import type { Request, RequestHandler, Response } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { usersCountMock } = vi.hoisted(() => ({ usersCountMock: vi.fn() }));
+const { usersCountMock, usersAggregateMock } = vi.hoisted(() => ({
+  usersCountMock: vi.fn(),
+  usersAggregateMock: vi.fn(),
+}));
 
 vi.mock("../../config/env.js", () => ({ env: {} }));
 vi.mock("../../config/database.js", () => ({
   db: {
-    collection: vi.fn(() => ({ countDocuments: usersCountMock })),
+    collection: vi.fn(() => ({
+      countDocuments: usersCountMock,
+      aggregate: usersAggregateMock,
+    })),
   },
 }));
 vi.mock("../../middlewares/requireAuth.js", () => ({
@@ -177,6 +183,7 @@ beforeEach(() => {
   skip.mockClear();
   limit.mockClear();
   usersCountMock.mockReset();
+  usersAggregateMock.mockReset();
 
   vi.spyOn(Batch, "find").mockImplementation(chain(() => batchRows) as never);
   vi.spyOn(Batch, "countDocuments").mockImplementation(
@@ -204,6 +211,7 @@ describe("authorization on /api/admin/*", () => {
       expect((await get(path, {}, "operator")).status).toBe(403);
       expect((await get(path, {}, "user")).status).toBe(403);
       expect(usersCountMock).not.toHaveBeenCalled();
+      expect(usersAggregateMock).not.toHaveBeenCalled();
       expect(Batch.find).not.toHaveBeenCalled();
       expect(Payment.find).not.toHaveBeenCalled();
       expect(Payment.aggregate).not.toHaveBeenCalled();
@@ -227,14 +235,19 @@ describe("GET /api/admin/stats", () => {
   }
 
   beforeEach(() => {
-    usersCountMock.mockImplementation((filter: Row) => {
-      if (filter.isVerified) return 1;
-      if (filter.role === "operator") return 4;
-      return 12;
-    });
+    usersAggregateMock.mockImplementation(() => ({
+      toArray: async () => [
+        { totalUsers: 0, totalOperators: 0, pendingOperators: 0 },
+      ],
+    }));
   });
 
-  it("counts users, operators, pending operators and batches", async () => {
+  it("counts users, operators, pending operators and batches in one pass", async () => {
+    usersAggregateMock.mockImplementation(() => ({
+      toArray: async () => [
+        { totalUsers: 12, totalOperators: 4, pendingOperators: 1 },
+      ],
+    }));
     const result = await get("/stats");
     expect(result.status).toBe(200);
     expect(result.body.message).toBe("Admin stats retrieved");
@@ -244,11 +257,25 @@ describe("GET /api/admin/stats", () => {
       pendingOperators: 1,
       totalBatches: 3,
     });
-    expect(usersCountMock).toHaveBeenCalledWith({});
-    expect(usersCountMock).toHaveBeenCalledWith({ role: "operator" });
-    expect(usersCountMock).toHaveBeenCalledWith({
-      role: "operator",
-      isVerified: { $ne: true },
+    // A single aggregation replaces the three separate users countDocuments.
+    expect(usersCountMock).not.toHaveBeenCalled();
+    expect(usersAggregateMock).toHaveBeenCalledTimes(1);
+    const pipeline = usersAggregateMock.mock.calls[0][0] as Row[];
+    expect(pipeline[1]).toEqual({ $project: { _id: 0 } });
+    const group = pipeline[0].$group as Row;
+    expect(group._id).toBeNull();
+    expect(group.totalUsers).toEqual({ $sum: 1 });
+    expect(group.totalOperators).toEqual({
+      $sum: { $cond: [{ $eq: ["$role", "operator"] }, 1, 0] },
+    });
+    expect(group.pendingOperators).toEqual({
+      $sum: {
+        $cond: [
+          { $and: [{ $eq: ["$role", "operator"] }, { $ne: ["$isVerified", true] }] },
+          1,
+          0,
+        ],
+      },
     });
     expect(Batch.countDocuments).toHaveBeenCalledWith({});
   });
@@ -275,7 +302,9 @@ describe("GET /api/admin/stats", () => {
   });
 
   it("returns zero revenue and an all-zero window on an empty dataset", async () => {
-    usersCountMock.mockImplementation(() => 0);
+    usersAggregateMock.mockImplementation(() => ({
+      toArray: async () => [],
+    }));
     batchRows = [];
     const result = await get("/stats");
     expect(result.body.data).toMatchObject({
@@ -296,6 +325,7 @@ describe("GET /api/admin/stats", () => {
   it("rejects unknown query parameters before any read", async () => {
     expect((await get("/stats", { page: "1" })).status).toBe(400);
     expect(usersCountMock).not.toHaveBeenCalled();
+    expect(usersAggregateMock).not.toHaveBeenCalled();
     expect(Payment.aggregate).not.toHaveBeenCalled();
   });
 });
