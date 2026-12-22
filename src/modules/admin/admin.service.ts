@@ -71,23 +71,59 @@ export async function getAdminStats() {
   const months = lastSixMonths();
   const users = db.collection("users");
 
-  const [totalUsers, totalOperators, pendingOperators, totalBatches, revenue] =
-    await Promise.all([
-      users.countDocuments({}),
-      users.countDocuments({ role: "operator" }),
-      users.countDocuments({ role: "operator", isVerified: { $ne: true } }),
-      Batch.countDocuments({}),
-      validRevenueByMonth(months),
-    ]);
+  const [userCounts, totalBatches, revenue] = await Promise.all([
+    // One pass over the users collection instead of three countDocuments
+    // calls that each scan the same documents.
+    users
+      .aggregate<{
+        totalUsers: number;
+        totalOperators: number;
+        pendingOperators: number;
+      }>([
+        {
+          $group: {
+            _id: null,
+            totalUsers: { $sum: 1 },
+            totalOperators: {
+              $sum: { $cond: [{ $eq: ["$role", "operator"] }, 1, 0] },
+            },
+            pendingOperators: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$role", "operator"] },
+                      { $ne: ["$isVerified", true] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+        { $project: { _id: 0 } },
+      ])
+      .toArray(),
+    Batch.countDocuments({}),
+    validRevenueByMonth(months),
+  ]);
+
+  const counts = userCounts[0] ?? {
+    totalUsers: 0,
+    totalOperators: 0,
+    pendingOperators: 0,
+  };
 
   const monthly = new Map(
     revenue.monthly.map((entry) => [entry.month, entry.revenue]),
   );
 
   return {
-    totalUsers,
-    totalOperators,
-    pendingOperators,
+    totalUsers: counts.totalUsers,
+    totalOperators: counts.totalOperators,
+    pendingOperators: counts.pendingOperators,
     totalBatches,
     totalValidRevenue: revenue.total[0]?.revenue ?? 0,
     monthlyRevenue: months.map((month) => ({

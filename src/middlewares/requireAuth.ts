@@ -97,6 +97,9 @@ export const requireAuth: RequestHandler = async (req, res, next) => {
     role: normalizeRole(record.role),
     isVerified: record.isVerified === true,
   };
+  // The record was just read; handlers such as getMe can reuse it instead of
+  // issuing the same findOne a second time.
+  req.authRecord = record;
 
   next();
 };

@@ -42,8 +42,18 @@ function toSafeUser(doc: UserDoc): ISafeUser {
   };
 }
 
-export async function getProfile(userId: string): Promise<ISafeUser> {
-  const doc = await findUser(userId);
+/**
+ * Returns the profile for `userId`. `knownDoc` is the record requireAuth
+ * already loaded for this request; when it matches the id it is reused so
+ * /api/users/me does not run the same findOne twice.
+ */
+export async function getProfile(
+  userId: string,
+  knownDoc?: UserDoc | null,
+): Promise<ISafeUser> {
+  const doc = knownDoc && String(knownDoc._id) === userId
+    ? knownDoc
+    : await findUser(userId);
   if (!doc) throw httpError(404, "User not found");
   return toSafeUser(doc);
 }

@@ -20,7 +20,7 @@ export async function getMe(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const user = await userService.getProfile(userId);
+  const user = await userService.getProfile(userId, req.authRecord);
   res
     .status(200)
     .json({ success: true, message: "Profile retrieved", data: user });

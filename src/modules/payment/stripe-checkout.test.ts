@@ -43,6 +43,7 @@ import type { ICheckoutAttempt } from "./checkout-attempt.model.js";
 import paymentRouter from "./payment.route.js";
 import { validatePayment, queryTransaction } from "./payment.gateway.js";
 import {
+  CHECKOUT_LOCK_GRACE_MS,
   initStripeCheckout,
   isTrustedStripeCheckoutUrl,
 } from "./stripe-checkout.service.js";
@@ -368,11 +369,8 @@ describe("Stripe checkout", () => {
   });
   it.each([
     "initiating",
-    "ready",
     "uncertain",
     "review",
-    "failed",
-    "cancelled",
   ] as const)("preserves unresolved legacy %s attempts", async (state) => {
     seedLegacyAttempt(state);
     const before = { ...records.get(orderId)! };
@@ -382,6 +380,27 @@ describe("Stripe checkout", () => {
     expect(createSession).not.toHaveBeenCalled();
     expect(records.get(orderId)).toEqual(before);
   });
+  it.each([
+    "ready",
+    "failed",
+    "cancelled",
+  ] as const)(
+    "replaces a legacy %s attempt that can no longer be paid",
+    async (state) => {
+      seedLegacyAttempt(state);
+      await expect(
+        initStripeCheckout(buyerEmail, orderId),
+      ).resolves.toMatchObject({ orderId, sessionId: "cs_test_1" });
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(records.get(orderId)).toMatchObject({
+        provider: "stripe",
+        state: "ready",
+        attemptId: expect.any(String),
+      });
+      // The stale session identity never survives into the new claim.
+      expect(records.get(orderId)!.sessionKey).toBeUndefined();
+    },
+  );
   it("sanitizes gateway failure and prevents a second request", async () => {
     createSession.mockRejectedValueOnce(new Error("sk_test_secret"));
     await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
@@ -423,9 +442,45 @@ describe("Stripe checkout", () => {
       sessionId: "cs_test_1",
     });
   });
-  it("blocks expired ready sessions", async () => {
+  it("replaces an expired ready session with a fresh checkout", async () => {
     await initStripeCheckout(buyerEmail, orderId);
     records.get(orderId)!.reusableUntil = new Date(0);
+    await expect(initStripeCheckout(buyerEmail, orderId)).resolves.toMatchObject(
+      { orderId, sessionId: "cs_test_1" },
+    );
+    expect(createSession).toHaveBeenCalledTimes(2);
+    expect(records.get(orderId)).toMatchObject({
+      provider: "stripe",
+      state: "ready",
+    });
+  });
+  it("replaces a ready session whose checkout url is missing", async () => {
+    await initStripeCheckout(buyerEmail, orderId);
+    delete records.get(orderId)!.gatewayUrl;
+    await expect(initStripeCheckout(buyerEmail, orderId)).resolves.toMatchObject(
+      { orderId, sessionId: "cs_test_1" },
+    );
+    expect(createSession).toHaveBeenCalledTimes(2);
+  });
+  it.each(["initiating", "uncertain"] as const)(
+    "replaces an abandoned %s claim after the grace period",
+    async (state) => {
+      seedLegacyAttempt(state);
+      records.get(orderId)!.updatedAt = new Date(
+        Date.now() - CHECKOUT_LOCK_GRACE_MS - 1000,
+      );
+      await expect(
+        initStripeCheckout(buyerEmail, orderId),
+      ).resolves.toMatchObject({ orderId, sessionId: "cs_test_1" });
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(records.get(orderId)).toMatchObject({ state: "ready" });
+    },
+  );
+  it("never replaces a claim that still holds settlement evidence", async () => {
+    await initStripeCheckout(buyerEmail, orderId);
+    const attempt = records.get(orderId)!;
+    attempt.reusableUntil = new Date(0);
+    attempt.settlementOutcome = "manual_review";
     await expect(initStripeCheckout(buyerEmail, orderId)).rejects.toMatchObject(
       { status: 409 },
     );

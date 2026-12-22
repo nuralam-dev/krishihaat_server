@@ -44,6 +44,25 @@ export function isTrustedStripeCheckoutUrl(value: string): boolean {
   }
 }
 
+// How long an `initiating`/`uncertain` claim is honoured before it counts as
+// abandoned. A Stripe session request completes in seconds, so anything older
+// can no longer be waited on and must not strand a pending, unpaid order.
+export const CHECKOUT_LOCK_GRACE_MS = 60_000;
+
+/**
+ * The claim is only live while it can still hand the buyer a working,
+ * non-expired gateway URL. `reusableUntil` mirrors Stripe's own `expires_at`,
+ * and a URL is persisted only after it passed validation, so a missing or
+ * untrusted URL means no buyer ever received a payable link.
+ */
+function hasLiveCheckoutUrl(attempt: ICheckoutAttempt): boolean {
+  return (
+    isTrustedStripeCheckoutUrl(attempt.gatewayUrl ?? "") &&
+    attempt.reusableUntil instanceof Date &&
+    attempt.reusableUntil.getTime() > Date.now()
+  );
+}
+
 function reusable(attempt: ICheckoutAttempt, email: string, amount: number) {
   return (
     attempt.provider === "stripe" &&
@@ -52,11 +71,60 @@ function reusable(attempt: ICheckoutAttempt, email: string, amount: number) {
     attempt.amount === amount &&
     attempt.currency === "BDT" &&
     Boolean(attempt.sessionId) &&
-    isTrustedStripeCheckoutUrl(attempt.gatewayUrl ?? "") &&
-    attempt.reusableUntil instanceof Date &&
-    attempt.reusableUntil.getTime() > Date.now()
+    hasLiveCheckoutUrl(attempt)
   );
 }
+
+/**
+ * Whether an existing claim may be replaced by a fresh attempt. The caller
+ * has already verified the order is still `pending` + `unpaid`, so a terminal
+ * non-payment cannot hide captured money: money is only possible while a
+ * settlement outcome exists or the attempt sits in manual review, and those
+ * claims are never stolen. Everything else blocks only while it could still
+ * produce a payable checkout URL.
+ */
+function lockIsStale(attempt: ICheckoutAttempt): boolean {
+  if (attempt.settlementOutcome) return false;
+  switch (attempt.state) {
+    case "ready":
+      // Expired, abandoned or URL-less sessions can never be paid again.
+      return !hasLiveCheckoutUrl(attempt);
+    case "initiating":
+    case "uncertain": {
+      // The provider request may still be running, or its session may not
+      // have been handed out yet: only age proves the attempt was abandoned.
+      const age =
+        attempt.updatedAt instanceof Date
+          ? Date.now() - attempt.updatedAt.getTime()
+          : Number.POSITIVE_INFINITY;
+      return age >= CHECKOUT_LOCK_GRACE_MS;
+    }
+    // Verified failure, cancellation and a Stripe `checkout.session.expired`
+    // webhook all end here without capturing money for this order.
+    case "failed":
+    case "cancelled":
+      return true;
+    default:
+      // `review`, `settled` and `refund_pending` keep their lock.
+      return false;
+  }
+}
+
+// Session identity and settlement evidence never survive into a replacement
+// attempt: a late webhook for the replaced session must find no claim instead
+// of a claim that now belongs to a different attempt.
+const CLEAR_CHECKOUT_EVIDENCE = {
+  sessionId: 1,
+  paymentIntentId: 1,
+  stripeEventId: 1,
+  sessionKey: 1,
+  gatewayUrl: 1,
+  reusableUntil: 1,
+  settlementOutcome: 1,
+  settlementReason: 1,
+  settlementAt: 1,
+  verifiedPayment: 1,
+} as const;
 
 export async function initStripeCheckout(buyerEmail: string, orderId: string) {
   if (!/^[0-9a-f]{24}$/i.test(orderId))
@@ -131,28 +199,15 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
       cropName: order.cropName,
     },
   };
-  // Only a definitive rejection permits a new attempt. Never steal stale
-  // initiating/uncertain locks: the provider may already have a live session.
+  // A new attempt takes over a claim only when it can no longer produce a
+  // payable checkout URL; a live session always wins so one order can never
+  // hold two buyable sessions at once.
   const { _id, ...attemptFields } = attempt;
   let claimed;
   try {
     claimed = await CheckoutAttempt.findOneAndUpdate(
       { _id, state: "rejected", buyerEmail },
-      {
-        $set: attemptFields,
-        $unset: {
-          sessionId: 1,
-          paymentIntentId: 1,
-          stripeEventId: 1,
-          sessionKey: 1,
-          gatewayUrl: 1,
-          reusableUntil: 1,
-          settlementOutcome: 1,
-          settlementReason: 1,
-          settlementAt: 1,
-          verifiedPayment: 1,
-        },
-      },
+      { $set: attemptFields, $unset: CLEAR_CHECKOUT_EVIDENCE },
       { new: true, runValidators: true },
     );
   } catch {
@@ -177,10 +232,45 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
           checkoutUrl: existing.gatewayUrl!,
         };
       }
-      throw httpError(
-        409,
-        "Checkout already active or requires reconciliation",
-      );
+      // An expired, abandoned or URL-less session used to lock the order
+      // forever; replace it instead so a pending, unpaid order stays payable.
+      if (!existing || !lockIsStale(existing)) {
+        throw httpError(
+          409,
+          "Checkout already active or requires reconciliation",
+        );
+      }
+      // Conditional on the stale claim itself: only one concurrent retry can
+      // take it over, and the loser sees whatever replaced it.
+      let reclaimed;
+      try {
+        reclaimed = await CheckoutAttempt.findOneAndUpdate(
+          {
+            _id: attempt._id,
+            tranId: existing.tranId,
+            state: existing.state,
+            buyerEmail,
+          },
+          { $set: attemptFields, $unset: CLEAR_CHECKOUT_EVIDENCE },
+          { new: true, runValidators: true },
+        );
+      } catch {
+        throw httpError(503, "Unable to claim checkout attempt");
+      }
+      if (!reclaimed) {
+        const current = await CheckoutAttempt.findById(attempt._id).lean();
+        if (current && reusable(current, buyerEmail, amount)) {
+          return {
+            orderId,
+            sessionId: current.sessionId!,
+            checkoutUrl: current.gatewayUrl!,
+          };
+        }
+        throw httpError(
+          409,
+          "Checkout already active or requires reconciliation",
+        );
+      }
     }
   }
 
@@ -190,8 +280,9 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     provider: "stripe",
     state: "initiating",
   };
-  // Best effort: an uncertain attempt is visible to recovery and can never be
-  // claimed again blindly, so a failed mark must not mask the original error.
+  // Best effort: an uncertain attempt is visible to recovery and is never
+  // claimed again blindly before the grace period, so a failed mark must not
+  // mask the original error.
   async function markUncertain(): Promise<void> {
     try {
       await CheckoutAttempt.updateOne(claimFilter, {
@@ -223,6 +314,9 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
         success_url: successUrl.toString(),
         cancel_url: cancelUrl.toString(),
       },
+      // Scoped to this attempt: a replaced claim carries a fresh id, so a
+      // retry never replays an earlier attempt's key, while SDK-level retries
+      // of this very request stay deduplicated at Stripe.
       { idempotencyKey: `stripe-checkout:${orderId}:${attemptId}` },
     );
   } catch {
