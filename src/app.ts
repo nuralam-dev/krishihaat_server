@@ -6,7 +6,7 @@ import { pinoHttp } from "pino-http";
 import { toNodeHandler } from "better-auth/node";
 
 import { connectDatabase } from "./config/database.js";
-import { auth, clientOrigins } from "./lib/auth.js";
+import { auth, clientOrigin, clientOrigins } from "./lib/auth.js";
 import { authFeatureLog, logFeatureStatus } from "./lib/feature-logs.js";
 import adminRouter from "./modules/admin/admin.route.js";
 import aiRouter from "./modules/ai/ai.route.js";
@@ -27,6 +27,18 @@ logFeatureStatus();
 const app = express();
 
 app.disable("x-powered-by");
+
+// Routing matches on `req.url`, and a duplicated leading slash
+// (`//api/auth/callback/google`) never matches `/api/auth/*splat`, so an
+// otherwise valid auth request would fall through to the 404 below. Collapse
+// it before any router runs; `req.originalUrl` keeps the untouched path for
+// logging.
+app.use((req, _res, next) => {
+  if (req.url.startsWith("//")) {
+    req.url = req.url.replace(/^\/+/, "/");
+  }
+  next();
+});
 
 // Vercel's TS resolver selects Helmet's CJS declarations for this ESM import.
 // Accept both export shapes while retaining a statically traceable import.
@@ -67,6 +79,9 @@ app.use(
 // BetterAuth reads the raw request body itself, so it has to run before
 // express.json() consumes the stream. Express 5 needs the named wildcard.
 // `authFeatureLog` only attaches a `finish` listener, so it must run first.
+// This pair must stay above the catch-all 404 at the bottom of this file:
+// `/api/auth/*splat` is what matches every BetterAuth endpoint, including the
+// Google callback at `/api/auth/callback/google`.
 app.use("/api/auth", authFeatureLog);
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
@@ -84,6 +99,28 @@ app.get("/health", (_req, res) => {
   res.status(200).json({
     success: true,
     message: "KrishiHaat API is running",
+  });
+});
+
+// BetterAuth's production default for a failed OAuth round trip is a redirect
+// to this server's own `/?error=<code>`. Without a route here that rendered
+// the JSON 404 below, so a sign-in failure looked like a broken route.
+// Forward the code to the client's login page; the bare API root gets a real
+// answer instead of a 404.
+app.get("/", (req, res) => {
+  const error = req.query.error;
+  if (typeof error === "string" && error.length > 0) {
+    res.redirect(
+      302,
+      `${clientOrigin}/login?error=${encodeURIComponent(error)}`,
+    );
+    return;
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "KrishiHaat API",
+    health: "/health",
   });
 });
 

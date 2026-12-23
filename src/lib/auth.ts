@@ -13,6 +13,10 @@ export const googleEnabled = Boolean(
   env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET,
 );
 
+// The deployed client. Also the fallback for redirects when production left
+// CLIENT_URL at its `http://localhost:3000` default.
+const deployedClientOrigin = "https://krishihaat-client-mu.vercel.app";
+
 // The browser client is served from its own origin, so BetterAuth must trust
 // it before it accepts the `Origin` header of the social sign-in request or
 // the absolute callbackURL it redirects to after Google consent. Values are
@@ -20,13 +24,23 @@ export const googleEnabled = Boolean(
 // comparison against the request origin fail.
 export const clientOrigins = [
   ...new Set(
-    [
-      env.CLIENT_URL,
-      "https://krishihaat-client-mu.vercel.app",
-      "http://localhost:3000",
-    ].map((value) => new URL(value).origin),
+    [env.CLIENT_URL, deployedClientOrigin, "http://localhost:3000"].map(
+      (value) => new URL(value).origin,
+    ),
   ),
 ];
+
+// Where redirects send the browser back to. `clientOrigins` is the list the
+// server *accepts*; this is the one origin it *sends a user to*, so
+// CLIENT_URL wins whenever it names a real host.
+const configuredClient = new URL(env.CLIENT_URL);
+const isLoopback = ["localhost", "127.0.0.1"].includes(
+  configuredClient.hostname,
+);
+export const clientOrigin =
+  env.NODE_ENV === "production" && isLoopback
+    ? deployedClientOrigin
+    : configuredClient.origin;
 
 // A cookie can only be sent from `https://krishihaat-client-mu.vercel.app` to
 // `https://krishihaat-server-rho.vercel.app` when it is marked
@@ -54,9 +68,20 @@ function isValidPassword(password: unknown): boolean {
 }
 
 export const auth = betterAuth({
+  // `env.BETTER_AUTH_URL` is normalized in config/env.ts (trailing slashes
+  // stripped), so the redirect_uri built from this value is always
+  // `<origin>/api/auth/callback/google` - never `//api/auth/...`.
   baseURL: env.BETTER_AUTH_URL,
   secret: env.BETTER_AUTH_SECRET,
   trustedOrigins: clientOrigins,
+  // Where a failed OAuth round trip sends the browser. BetterAuth's
+  // production default is the server's own `/?error=<code>`, which Express
+  // answered with the JSON 404 - so "Continue with Google" appeared to come
+  // back with `Route not found` instead of the real sign-in error. The
+  // client's login page receives the machine-readable `?error=` code.
+  onAPIError: {
+    errorURL: `${clientOrigin}/login`,
+  },
   advanced: {
     // Spread over BetterAuth's per-cookie defaults (`secure`, `sameSite: "lax"`,
     // `httpOnly`) for every cookie it issues, so the session cookie survives the

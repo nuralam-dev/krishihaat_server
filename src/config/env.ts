@@ -60,7 +60,14 @@ const envSchema = z
     BETTER_AUTH_SECRET: z
       .string()
       .min(32, "BETTER_AUTH_SECRET must be at least 32 characters"),
-    BETTER_AUTH_URL: z.url("BETTER_AUTH_URL must be a valid URL"),
+    BETTER_AUTH_URL: z
+      .url("BETTER_AUTH_URL must be a valid URL")
+      // A trailing slash survives into every string join, so a naive
+      // `${BETTER_AUTH_URL}/api/auth/...` produces `//api/auth/...` - a path
+      // Express cannot match, and a callback URL Google would reject. Strip
+      // it once here so every consumer (BetterAuth's `baseURL` included)
+      // works from the same normalized value.
+      .transform((value) => value.replace(/\/+$/, "")),
     // Google OAuth is optional, but the pair must always be provided together.
     GOOGLE_CLIENT_ID: z.string().default(""),
     GOOGLE_CLIENT_SECRET: z.string().default(""),
