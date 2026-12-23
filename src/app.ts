@@ -7,6 +7,7 @@ import { toNodeHandler } from "better-auth/node";
 
 import { connectDatabase } from "./config/database.js";
 import { auth, clientOrigins } from "./lib/auth.js";
+import { authFeatureLog, logFeatureStatus } from "./lib/feature-logs.js";
 import adminRouter from "./modules/admin/admin.route.js";
 import aiRouter from "./modules/ai/ai.route.js";
 import batchRouter from "./modules/batch/batch.route.js";
@@ -18,6 +19,10 @@ import { stripeWebhook } from "./modules/payment/stripe-webhook.controller.js";
 import { isPaymentCallbackUrl } from "./modules/payment/payment-callback.http.js";
 import uploadRouter from "./modules/upload/upload.route.js";
 import userRouter, { adminUserRouter } from "./modules/user/user.route.js";
+
+// Vercel imports this module without running `server.ts`, so the optional
+// integration warnings have to live here to fire in production too.
+logFeatureStatus();
 
 const app = express();
 
@@ -61,6 +66,8 @@ app.use(
 
 // BetterAuth reads the raw request body itself, so it has to run before
 // express.json() consumes the stream. Express 5 needs the named wildcard.
+// `authFeatureLog` only attaches a `finish` listener, so it must run first.
+app.use("/api/auth", authFeatureLog);
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
 const json = express.json();

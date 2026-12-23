@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import mongoose from "mongoose";
+import pino from "pino";
 import type Stripe from "stripe";
 
 import { env } from "../../config/env.js";
@@ -13,8 +14,67 @@ import {
 import { getStripeClient } from "./stripe.config.js";
 import { processStripeEvent } from "./stripe-settlement.service.js";
 
-function httpError(status: number, message: string): Error {
-  return Object.assign(new Error(message), { status });
+// Checkout failures are logged with a stable, secret-free `code` so operators
+// can tell a missing env var from a Stripe API rejection in production. The
+// central error handler masks 5xx messages, so this log line is the only place
+// the reason survives for support.
+const logger = pino({ name: "stripe-checkout" });
+
+function httpError(status: number, message: string, code?: string): Error {
+  const error = Object.assign(new Error(message), { status });
+  if (code) Object.assign(error, { code });
+  return error;
+}
+
+/** 503: checkout cannot start locally — env, claim or persistence. */
+function checkoutUnavailable(
+  code: string,
+  message: string,
+  detail: Record<string, unknown> = {},
+): Error {
+  logger.warn({ status: 503, code, ...detail }, message);
+  return httpError(503, message, code);
+}
+
+/** 502: Stripe rejected the request or answered with an unusable session. */
+function gatewayFailure(
+  code: string,
+  message: string,
+  detail: Record<string, unknown> = {},
+): Error {
+  logger.error({ status: 502, code, ...detail }, message);
+  return httpError(502, message, code);
+}
+
+/** 409: a live checkout claim owns this order, or the order turned ineligible. */
+function checkoutConflict(
+  code: string,
+  message: string,
+  detail: Record<string, unknown> = {},
+): Error {
+  logger.warn({ status: 409, code, ...detail }, message);
+  return httpError(409, message, code);
+}
+
+// Key-shaped tokens never reach a log line: only Stripe's own classification
+// survives, with credentials redacted from the provider message.
+const SECRET_TOKEN_PATTERN =
+  /\b(?:sk|pk|rk)_(?:test|live)_[A-Za-z0-9]+|\bwhsec_[A-Za-z0-9]+/g;
+
+function stripeRejection(reason: unknown): Record<string, unknown> {
+  if (!(reason instanceof Error)) return { message: "unknown failure" };
+  const stripe = reason as Error & {
+    type?: unknown;
+    code?: unknown;
+    statusCode?: unknown;
+  };
+  return {
+    type: typeof stripe.type === "string" ? stripe.type : undefined,
+    stripeCode: typeof stripe.code === "string" ? stripe.code : undefined,
+    statusCode:
+      typeof stripe.statusCode === "number" ? stripe.statusCode : undefined,
+    message: stripe.message.replace(SECRET_TOKEN_PATTERN, "[redacted]"),
+  };
 }
 
 // Hostnames Stripe uses for hosted Checkout payment links. The session id
@@ -131,12 +191,28 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     throw httpError(400, "Invalid order id");
   if (!buyerEmail) throw httpError(401, "Authentication required");
   if (env.STRIPE_CHECKOUT_ENABLED !== true)
-    throw httpError(503, "Stripe checkout is disabled");
+    throw checkoutUnavailable(
+      "STRIPE_CHECKOUT_DISABLED",
+      "Stripe checkout is disabled",
+      { orderId },
+    );
   let stripe;
   try {
     stripe = getStripeClient();
   } catch {
-    throw httpError(503, "Stripe checkout is not configured");
+    // Variable names only: which credential is absent is the diagnosis, the
+    // credential itself must never be logged or returned.
+    const missing = [
+      ...(env.STRIPE_SECRET_KEY ? [] : ["STRIPE_SECRET_KEY"]),
+      ...(env.STRIPE_WEBHOOK_SECRET ? [] : ["STRIPE_WEBHOOK_SECRET"]),
+    ];
+    throw checkoutUnavailable(
+      "STRIPE_CHECKOUT_NOT_CONFIGURED",
+      "Stripe checkout is not configured",
+      missing.length
+        ? { orderId, missing }
+        : { orderId, reason: "stripe_client_init_failed" },
+    );
   }
 
   const order = await Order.findOne({ _id: orderId, buyerEmail }).lean();
@@ -211,7 +287,7 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
       { new: true, runValidators: true },
     );
   } catch {
-    throw httpError(503, "Unable to claim checkout attempt");
+    throw checkoutUnavailable("CHECKOUT_CLAIM_UNAVAILABLE", "Unable to claim checkout attempt", { orderId });
   }
   if (!claimed) {
     try {
@@ -222,7 +298,7 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
         !("code" in error) ||
         error.code !== 11000
       ) {
-        throw httpError(503, "Unable to claim checkout attempt");
+        throw checkoutUnavailable("CHECKOUT_CLAIM_UNAVAILABLE", "Unable to claim checkout attempt", { orderId });
       }
       const existing = await CheckoutAttempt.findById(attempt._id).lean();
       if (existing && reusable(existing, buyerEmail, amount)) {
@@ -235,9 +311,10 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
       // An expired, abandoned or URL-less session used to lock the order
       // forever; replace it instead so a pending, unpaid order stays payable.
       if (!existing || !lockIsStale(existing)) {
-        throw httpError(
-          409,
+        throw checkoutConflict(
+          "CHECKOUT_LOCKED",
           "Checkout already active or requires reconciliation",
+          { orderId },
         );
       }
       // Conditional on the stale claim itself: only one concurrent retry can
@@ -255,7 +332,7 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
           { new: true, runValidators: true },
         );
       } catch {
-        throw httpError(503, "Unable to claim checkout attempt");
+        throw checkoutUnavailable("CHECKOUT_CLAIM_UNAVAILABLE", "Unable to claim checkout attempt", { orderId });
       }
       if (!reclaimed) {
         const current = await CheckoutAttempt.findById(attempt._id).lean();
@@ -266,9 +343,10 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
             checkoutUrl: current.gatewayUrl!,
           };
         }
-        throw httpError(
-          409,
+        throw checkoutConflict(
+          "CHECKOUT_LOCKED",
           "Checkout already active or requires reconciliation",
+          { orderId },
         );
       }
     }
@@ -319,9 +397,13 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
       // of this very request stay deduplicated at Stripe.
       { idempotencyKey: `stripe-checkout:${orderId}:${attemptId}` },
     );
-  } catch {
+  } catch (reason) {
     await markUncertain();
-    throw httpError(502, "Stripe checkout request failed");
+    throw gatewayFailure(
+      "STRIPE_SESSION_CREATE_REJECTED",
+      "Stripe checkout request failed",
+      { orderId, stripe: stripeRejection(reason) },
+    );
   }
 
   // The session now exists at Stripe. Record its identity before validating
@@ -349,7 +431,11 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     if (persisted.matchedCount !== 1) throw new Error("Lost checkout claim");
   } catch {
     await markUncertain();
-    throw httpError(503, "Unable to persist checkout session; reconciliation required");
+    throw checkoutUnavailable(
+      "CHECKOUT_SESSION_PERSIST_FAILED",
+      "Unable to persist checkout session; reconciliation required",
+      { orderId, stage: "session_identity" },
+    );
   }
 
   if (
@@ -364,7 +450,11 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     session.expires_at * 1000 <= Date.now()
   ) {
     await markUncertain();
-    throw httpError(502, "Stripe checkout request failed");
+    throw gatewayFailure(
+      "STRIPE_SESSION_INVALID",
+      "Stripe checkout request failed",
+      { orderId, stage: "session_validation" },
+    );
   }
   try {
     const result = await CheckoutAttempt.updateOne(
@@ -381,9 +471,10 @@ export async function initStripeCheckout(buyerEmail: string, orderId: string) {
     );
     if (result.matchedCount !== 1) throw new Error("Lost checkout claim");
   } catch {
-    throw httpError(
-      503,
+    throw checkoutUnavailable(
+      "CHECKOUT_SESSION_READY_PERSIST_FAILED",
       "Unable to persist checkout session; reconciliation required",
+      { orderId, stage: "session_ready" },
     );
   }
   return { orderId, sessionId: session.id, checkoutUrl: session.url };
@@ -524,13 +615,23 @@ export async function recoverStripeCheckoutAttempt(
   try {
     stripe = getStripeClient();
   } catch {
-    throw httpError(503, "Stripe checkout is not configured");
+    // Which state blocked the client is the diagnosis; values stay out of logs.
+    const disabled = env.STRIPE_CHECKOUT_ENABLED !== true;
+    throw checkoutUnavailable(
+      disabled ? "STRIPE_CHECKOUT_DISABLED" : "STRIPE_CHECKOUT_NOT_CONFIGURED",
+      disabled ? "Stripe checkout is disabled" : "Stripe checkout is not configured",
+      { orderId, sessionId },
+    );
   }
   let session: Stripe.Checkout.Session;
   try {
     session = await stripe.checkout.sessions.retrieve(sessionId);
-  } catch {
-    throw httpError(502, "Stripe session could not be retrieved");
+  } catch (reason) {
+    throw gatewayFailure(
+      "STRIPE_SESSION_RETRIEVE_FAILED",
+      "Stripe session could not be retrieved",
+      { orderId, sessionId, stripe: stripeRejection(reason) },
+    );
   }
 
   const mismatch = recoveryMismatchReason(attempt, session, sessionId);

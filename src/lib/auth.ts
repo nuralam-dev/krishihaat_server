@@ -6,7 +6,12 @@ import { jwt } from "better-auth/plugins";
 import { db, mongoClient } from "../config/database.js";
 import { env } from "../config/env.js";
 
-const googleEnabled = Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
+// Single source of truth for whether Google sign-in is configured; the
+// startup and request diagnostics in `feature-logs.ts` read the same value so
+// the two can never disagree.
+export const googleEnabled = Boolean(
+  env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET,
+);
 
 // The browser client is served from its own origin, so BetterAuth must trust
 // it before it accepts the `Origin` header of the social sign-in request or
